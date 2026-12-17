@@ -1,0 +1,356 @@
+"""Filename inspection, manual TMDB resolution/rebinding, and pending hold resumption."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import quote
+
+from app.clients.qbittorrent import QbClientPool
+from app.db.repositories import (
+    DownloadsRepo,
+    PendingIdentRepo,
+    QbRepo,
+    RssItemsRepo,
+    SettingsRepo,
+    SubscriptionsRepo,
+    TmdbCatalogRepo,
+)
+from app.domain.models import norm_title
+from app.domain.parser import parse_torrent_title
+from app.domain.renamer_logic import (
+    SUB_EXTS,
+    VIDEO_EXTS,
+    append_tmdb_tag_to_filename,
+    append_tmdb_tag_to_folder,
+    strip_tmdb_tag,
+)
+from app.domain.spec import build_spec_profile
+from app.services.tmdb_resolver import TmdbResolver
+
+logger = logging.getLogger(__name__)
+
+
+class IdentificationService:
+    """Inspect torrent titles, learn manual TMDB mappings, and resume held qBittorrent tasks."""
+
+    def __init__(
+        self,
+        *,
+        settings_repo: SettingsRepo,
+        rss_items_repo: RssItemsRepo,
+        catalog_repo: TmdbCatalogRepo,
+        pending_ident_repo: PendingIdentRepo,
+        downloads_repo: DownloadsRepo,
+        qb_repo: QbRepo,
+        qb_pool: QbClientPool,
+        tmdb_resolver: TmdbResolver,
+        subs_repo: SubscriptionsRepo | None = None,
+    ) -> None:
+        self.settings_repo = settings_repo
+        self.rss_items_repo = rss_items_repo
+        self.catalog_repo = catalog_repo
+        self.pending_ident_repo = pending_ident_repo
+        self.downloads_repo = downloads_repo
+        self.qb_repo = qb_repo
+        self.qb_pool = qb_pool
+        self.tmdb_resolver = tmdb_resolver
+        self.subs_repo = subs_repo
+        self.qb_manager_service: Any = None
+        self.renamer_service: Any = None
+
+    def inspect_filename(self, raw_text: str) -> dict[str, Any]:
+        """Parse and inspect TMDB recognition result for any filename or RSS title."""
+        text = (raw_text or "").strip()
+        if not text:
+            raise ValueError("请输入文件名或种子标题")
+
+        clean_text = strip_tmdb_tag(text)
+        parsed = parse_torrent_title(clean_text)
+        resolved = self.tmdb_resolver.resolve_parsed(parsed, allow_api=True)
+
+        base_keys = list(
+            dict.fromkeys([norm_title(c) for c in [*parsed.all_title_candidates, parsed.main_title] if norm_title(c)])
+        )
+        year_keys = [f"{k}:{parsed.year}" for k in base_keys] if parsed.year else []
+        norm_keys = [*year_keys, *base_keys]
+
+        matched = bool(resolved.get("confident") and resolved.get("tmdb_id"))
+        tid = int(resolved["tmdb_id"]) if matched else None
+        tkind = str(resolved.get("tmdb_kind") or ("movie" if parsed.media_type == "movie" else "tv"))
+        eff_cat = str(resolved.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv"))
+        spec = build_spec_profile(parsed, eff_cat)
+
+        cat_row = self.catalog_repo.get(tid, tkind) if (tid and tkind) else None
+        poster_path = (resolved.get("poster_path") or (cat_row or {}).get("poster_path") or "").strip()
+        poster_url = f"/api/wall/poster/tmdb?path={quote(poster_path, safe='')}" if poster_path else ""
+
+        rename_cfg = self.settings_repo.get("tmdb_rename")
+        tag_style = str(rename_cfg.get("tag_style") or "replace_group")
+        rename_preview = ""
+        if tid:
+            suffix = Path(clean_text).suffix.lower()
+            if suffix in VIDEO_EXTS or suffix in SUB_EXTS:
+                rename_preview = append_tmdb_tag_to_filename(clean_text, tid, tag_style=tag_style) or clean_text
+            else:
+                rename_preview = append_tmdb_tag_to_folder(clean_text, tid, tag_style=tag_style) or clean_text
+
+        ep_code = ""
+        if parsed.episodes:
+            ep_code = f"S{int(parsed.season or 1):02d}E{int(parsed.episodes[0]):02d}"
+            if len(parsed.episodes) > 1:
+                ep_code += f"-E{int(parsed.episodes[-1]):02d}"
+
+        return {
+            "raw_text": text,
+            "clean_text": clean_text,
+            "matched": matched,
+            "tmdb_id": tid,
+            "tmdb_kind": tkind,
+            "category": eff_cat,
+            "title": str(resolved.get("title") or parsed.title_cn or parsed.title_en or parsed.main_title or clean_text),
+            "original_title": str((cat_row or {}).get("original_title") or parsed.title_en or ""),
+            "year": (cat_row or {}).get("year") or parsed.year,
+            "poster_url": poster_url,
+            "source": str(resolved.get("source") or ""),
+            "reason": str(resolved.get("reason") or ""),
+            "rename_preview": rename_preview,
+            "norm_keys": norm_keys,
+            "parsed": {
+                "title_cn": parsed.title_cn,
+                "title_en": parsed.title_en,
+                "main_title": parsed.main_title,
+                "year": parsed.year,
+                "season": parsed.season,
+                "episodes": parsed.episodes,
+                "ep_code": ep_code,
+                "media_type": parsed.media_type,
+                "spec_label": spec.label,
+            },
+            "candidates": resolved.get("candidates") or [],
+        }
+
+    def resolve_identification(
+        self,
+        *,
+        tmdb_id: int,
+        tmdb_kind: str = "tv",
+        category: str = "",
+        ident_id: int | None = None,
+        norm_key: str = "",
+        guid_keys: list[str] | None = None,
+        old_tmdb_id: int | None = None,
+        old_tmdb_kind: str = "",
+        raw_text: str = "",
+        override_existing: bool = False,
+        resume_now: bool = False,
+    ) -> dict[str, Any]:
+        """Bind TMDB ID permanently across pending QB holds, unrecognized RSS items, filename corrections, or rebinding."""
+        norm_keys: list[str] = [norm_key] if norm_key else []
+        title_cn = ""
+        title_en = ""
+        parsed_year: int | None = None
+
+        if raw_text.strip():
+            clean_raw = strip_tmdb_tag(raw_text.strip())
+            rp = parse_torrent_title(clean_raw)
+            norm_keys.extend([norm_title(c) for c in [*rp.all_title_candidates, rp.main_title] if norm_title(c)])
+            title_cn = title_cn or rp.title_cn
+            title_en = title_en or rp.title_en
+            parsed_year = rp.year
+
+        if ident_id is not None:
+            item = self.pending_ident_repo.get(ident_id)
+            if not item:
+                raise ValueError("待识别记录不存在")
+            parsed = parse_torrent_title(item["raw_title"])
+            norm_keys.extend(
+                [
+                    item["norm_key"],
+                    norm_title(item.get("title_guess") or ""),
+                    norm_title(item.get("title_en") or ""),
+                    *(norm_title(c) for c in parsed.all_title_candidates),
+                    norm_title(parsed.main_title),
+                ]
+            )
+            title_cn = item.get("title_guess") or parsed.title_cn
+            title_en = item.get("title_en") or parsed.title_en
+            parsed_year = parsed_year or item.get("year") or parsed.year
+            norm_key = item["norm_key"]
+
+        if guid_keys:
+            for gk in guid_keys[:10]:
+                r = self.rss_items_repo.get(gk)
+                if r:
+                    p = parse_torrent_title(r["raw_title"])
+                    norm_keys.extend([norm_title(c) for c in p.all_title_candidates] + [norm_title(p.main_title)])
+                    if not title_cn:
+                        title_cn = p.title_cn
+                    if not title_en:
+                        title_en = p.title_en
+                    parsed_year = parsed_year or p.year
+            self.rss_items_repo.bind_tmdb_for_guid_keys(guid_keys, int(tmdb_id), tmdb_kind)
+
+        is_true_rebind = (
+            old_tmdb_id is not None
+            and bool(old_tmdb_kind)
+            and (int(old_tmdb_id) != int(tmdb_id) or old_tmdb_kind != tmdb_kind)
+        )
+        if is_true_rebind and old_tmdb_id is not None:
+            rebind_raws = [
+                *self.rss_items_repo.list_titles_for_tmdb(int(old_tmdb_id), old_tmdb_kind),
+                *(r["raw_title"] for r in self.downloads_repo.list_by_tmdb(int(old_tmdb_id), old_tmdb_kind)),
+            ]
+            for rt in rebind_raws:
+                p = parse_torrent_title(strip_tmdb_tag(rt))
+                norm_keys.extend(norm_title(c) for c in [*p.all_title_candidates, p.main_title] if norm_title(c))
+                if not title_cn and p.title_cn:
+                    title_cn = p.title_cn
+                if not title_en and p.title_en:
+                    title_en = p.title_en
+                parsed_year = parsed_year or p.year
+            override_existing = True
+            self.rss_items_repo.rebind_tmdb(int(old_tmdb_id), old_tmdb_kind, int(tmdb_id), tmdb_kind)
+        elif old_tmdb_id is not None and old_tmdb_kind:
+            self.rss_items_repo.rebind_tmdb(int(old_tmdb_id), old_tmdb_kind, int(tmdb_id), tmdb_kind)
+
+        dedup_keys = list(dict.fromkeys(k for k in norm_keys if k))
+        learned = self.tmdb_resolver.learn_manual_mapping(
+            norm_keys=dedup_keys,
+            tmdb_id=int(tmdb_id),
+            tmdb_kind=tmdb_kind,
+            category=category,
+            title_cn=title_cn,
+            title_en=title_en,
+            year=parsed_year,
+        )
+        if self.renamer_service is not None and hasattr(self.renamer_service, "invalidate_cache"):
+            self.renamer_service.invalidate_cache()
+
+        if is_true_rebind and old_tmdb_id is not None:
+            if self.subs_repo is not None:
+                old_sub = self.subs_repo.get(int(old_tmdb_id), old_tmdb_kind)
+                if old_sub is not None:
+                    if self.subs_repo.get(int(tmdb_id), tmdb_kind) is None:
+                        self.subs_repo.upsert(
+                            {
+                                **old_sub,
+                                "tmdb_id": int(tmdb_id),
+                                "tmdb_kind": tmdb_kind,
+                                "category": learned.get("category") or old_sub.get("category") or "tv",
+                                "title": learned.get("title") or old_sub.get("title") or "",
+                                "poster_path": learned.get("poster_path") or "",
+                            }
+                        )
+                    self.subs_repo.delete(int(old_tmdb_id), old_tmdb_kind)
+            rebound_hashes = self.downloads_repo.rebind_tmdb(
+                int(old_tmdb_id),
+                old_tmdb_kind,
+                int(tmdb_id),
+                tmdb_kind,
+                learned.get("title") or "",
+            )
+            ren_dry_run_rebind = bool(self.settings_repo.get("mode").get("renamer_dry_run", True))
+            if rebound_hashes and self.renamer_service is not None and not ren_dry_run_rebind:
+                rebound_set = {h.lower() for h in rebound_hashes if h}
+                for cfg in self.qb_repo.list_clients(enabled_only=True):
+                    try:
+                        for t in self.qb_pool.list_torrents(cfg):
+                            th = str(getattr(t, "hash", "") or "").lower()
+                            if th in rebound_set and float(getattr(t, "progress", 0.0) or 0.0) < 1.0:
+                                self.renamer_service.rename_torrent_pre_download(
+                                    cfg,
+                                    t,
+                                    known_tmdb_id=int(tmdb_id),
+                                    manual_override=True,
+                                    dry_run=False,
+                                )
+                    except Exception as exc:
+                        logger.debug("换绑后刷新 qB 预重命名失败: %s", exc)
+
+        eff_keys = set(dedup_keys)
+        if eff_keys:
+            all_rss = self.rss_items_repo.list(limit=1000)
+            extra_gks: list[str] = []
+            for r in all_rss:
+                if r.get("tmdb_id") is not None and not override_existing:
+                    continue
+                p = parse_torrent_title(r["raw_title"])
+                cand_ks = {norm_title(c) for c in [*p.all_title_candidates, p.main_title] if norm_title(c)}
+                if not (cand_ks & eff_keys):
+                    continue
+                if parsed_year and p.year and abs(int(p.year) - int(parsed_year)) > 1:
+                    continue
+                extra_gks.append(r["guid_key"])
+            if extra_gks:
+                self.rss_items_repo.bind_tmdb_for_guid_keys(extra_gks, int(tmdb_id), tmdb_kind)
+
+        resolved_rows: list[dict[str, Any]] = []
+        if ident_id is not None or norm_key:
+            resolved_rows.extend(self.pending_ident_repo.resolve(ident_id, norm_key, int(tmdb_id)))
+        for ek in dedup_keys:
+            if ek and ek != norm_key:
+                resolved_rows.extend(self.pending_ident_repo.resolve(None, ek, int(tmdb_id)))
+
+        resumed = 0
+        qb_dry_run = bool(self.settings_repo.get("mode").get("qb_manager_dry_run", True))
+        ren_dry_run = qb_dry_run or bool(self.settings_repo.get("mode").get("renamer_dry_run", True))
+        for r in resolved_rows:
+            if r.get("download_id"):
+                self.downloads_repo.update(int(r["download_id"]), {"tmdb_id": int(tmdb_id), "tmdb_kind": tmdb_kind})
+            t_hash = (r.get("torrent_hash") or "").strip()
+            if t_hash:
+                dl_rec = self.downloads_repo.find_by_hash(t_hash)
+                if dl_rec:
+                    self.downloads_repo.update(int(dl_rec["id"]), {"tmdb_id": int(tmdb_id), "tmdb_kind": tmdb_kind})
+                if resume_now and not qb_dry_run and r.get("qb_client"):
+                    cfg = self.qb_repo.get_client(r["qb_client"])
+                    if cfg:
+                        if self.renamer_service is not None:
+                            try:
+                                t_list = self.qb_pool.list_torrents(cfg)
+                                t_obj = next((t for t in t_list if t.hash == t_hash), None)
+                                if t_obj is None:
+                                    t_obj = SimpleNamespace(
+                                        hash=t_hash,
+                                        name=r.get("raw_title", ""),
+                                        save_path="",
+                                        state="stoppedDL",
+                                        progress=0.0,
+                                    )
+                                self.renamer_service.rename_torrent_pre_download(
+                                    cfg,
+                                    t_obj,
+                                    known_tmdb_id=int(tmdb_id),
+                                    manual_override=True,
+                                    dry_run=ren_dry_run,
+                                )
+                            except Exception as exc:
+                                logger.warning("恢复前预重命名失败 (%s): %s", t_hash, exc)
+                        try:
+                            self.qb_pool.resume_torrent(cfg, t_hash)
+                            resumed += 1
+                        except Exception as exc:
+                            logger.warning("手动识别后恢复种子失败 (%s): %s", t_hash, exc)
+
+        if self.qb_manager_service is not None:
+            self.qb_manager_service.clear_checked_cache()
+
+        return {"ok": True, **learned, "resolved_count": len(resolved_rows), "resumed": resumed, "dry_run": qb_dry_run}
+
+    def clear_identification_mapping(self, *, raw_text: str = "", norm_keys: list[str] | None = None) -> dict[str, Any]:
+        keys: list[str] = [k.strip() for k in (norm_keys or []) if k and k.strip()]
+        if raw_text.strip():
+            clean = strip_tmdb_tag(raw_text.strip())
+            parsed = parse_torrent_title(clean)
+            base_keys = [norm_title(c) for c in [*parsed.all_title_candidates, parsed.main_title] if norm_title(c)]
+            keys.extend(base_keys)
+            if parsed.year:
+                keys.extend(f"{k}:{parsed.year}" for k in base_keys)
+        dedup = list(dict.fromkeys(keys))
+        deleted = self.tmdb_resolver.clear_manual_mappings(dedup)
+        if self.qb_manager_service is not None:
+            self.qb_manager_service.clear_checked_cache()
+        return {"ok": True, "deleted": deleted}

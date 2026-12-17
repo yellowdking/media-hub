@@ -1,0 +1,442 @@
+"""PT RSS ingestion, favicon fetching, passkey error redaction, and on-demand gap backfill search."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from app.clients.rss import (
+    MIN_RSS_INTERVAL_SECONDS,
+    RssClient,
+    RssCooldownError,
+    build_fallback_svg_icon,
+    build_nexusphp_search_url,
+    extract_site_origin,
+    redact_rss_secrets,
+)
+from app.db.repositories import (
+    FeedsRepo,
+    RssItemsRepo,
+    RssRulesRepo,
+    SettingsRepo,
+    SubscriptionsRepo,
+    TmdbCatalogRepo,
+)
+from app.domain.models import norm_title
+from app.domain.parser import is_non_video_title, parse_torrent_title
+from app.domain.spec import build_spec_profile, is_item_eligible_untracked
+from app.services.tmdb_resolver import TmdbResolver
+
+logger = logging.getLogger(__name__)
+DOMAIN_STAGGER_SECONDS = 60
+
+
+def _domain_key(url: str) -> str:
+    try:
+        host = (urlparse(url or "").netloc or "").split(":")[0].lower()
+    except Exception:
+        return ""
+    for prefix in ("rss.", "www."):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+    return host
+
+
+def _parse_utc_ts(val: str | None) -> float:
+    if not val:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+class RssIngestService:
+    """Handle RSS feed polling, icon caching, TMDB batch resolution, and gap backfill search."""
+
+    def __init__(
+        self,
+        *,
+        settings_repo: SettingsRepo,
+        feeds_repo: FeedsRepo,
+        rss_items_repo: RssItemsRepo,
+        catalog_repo: TmdbCatalogRepo,
+        subs_repo: SubscriptionsRepo,
+        rss_client: RssClient,
+        tmdb_resolver: TmdbResolver,
+        icons_dir: Path,
+        run_auto_download_cb: Callable[..., dict[str, Any]],
+        run_rss_rules_cb: Callable[..., dict[str, Any]] | None = None,
+        rss_rules_repo: RssRulesRepo | None = None,
+    ) -> None:
+        self.settings_repo = settings_repo
+        self.feeds_repo = feeds_repo
+        self.rss_items_repo = rss_items_repo
+        self.catalog_repo = catalog_repo
+        self.subs_repo = subs_repo
+        self.rss_client = rss_client
+        self.tmdb_resolver = tmdb_resolver
+        self.icons_dir = icons_dir
+        self._run_auto_download_cb = run_auto_download_cb
+        self._run_rss_rules_cb = run_rss_rules_cb
+        self.rss_rules_repo = rss_rules_repo
+        self._poll_lock = threading.Lock()
+        self._search_cooldown: dict[int, float] = {}
+        self._feed_backoff: dict[int, tuple[int, float]] = {}
+        self._domain_last_fetch: dict[str, float] = {}
+        self._last_prune_ts: float = 0.0
+
+    def _global_proxy(self) -> str:
+        return (self.settings_repo.get("proxy").get("url") or "").strip()
+
+    def ensure_feed_icon(self, feed: dict[str, Any]) -> str:
+        existing = (feed.get("icon_path") or "").strip()
+        if existing and Path(existing).exists():
+            return existing
+        fid = int(feed["id"])
+        origin = extract_site_origin(feed["url"])
+
+        def _prune_old_icons(keep_path: Path | None = None) -> None:
+            for old in self.icons_dir.glob(f"feed_{fid}.*"):
+                if keep_path is not None and old == keep_path:
+                    continue
+                old.unlink(missing_ok=True)
+
+        if origin:
+            for sib in self.feeds_repo.list():
+                if int(sib["id"]) == fid:
+                    continue
+                sib_origin = (sib.get("site_origin") or extract_site_origin(sib.get("url") or "")).strip()
+                sib_icon = (sib.get("icon_path") or "").strip()
+                if sib_origin == origin and sib_icon and not sib_icon.lower().endswith(".svg"):
+                    sib_path = Path(sib_icon)
+                    if sib_path.exists():
+                        self.icons_dir.mkdir(parents=True, exist_ok=True)
+                        ext = sib_path.suffix.lower() or ".ico"
+                        dst_path = self.icons_dir / f"feed_{fid}{ext}"
+                        _prune_old_icons(keep_path=dst_path)
+                        dst_path.write_bytes(sib_path.read_bytes())
+                        saved = str(dst_path)
+                        self.feeds_repo.update(fid, {"icon_path": saved, "site_origin": origin})
+                        return saved
+
+        proxy = self._global_proxy() if feed.get("use_proxy") else None
+        _prune_old_icons()
+        saved = self.rss_client.fetch_site_favicon(
+            feed["url"],
+            self.icons_dir,
+            fid,
+            proxy=proxy or None,
+        )
+        if not saved:
+            # Persist a local SVG fallback so CF-protected sites are not re-crawled every 5 minutes
+            self.icons_dir.mkdir(parents=True, exist_ok=True)
+            svg_path = self.icons_dir / f"feed_{fid}.svg"
+            _prune_old_icons(keep_path=svg_path)
+            svg_data = build_fallback_svg_icon(feed.get("name") or "PT")
+            if isinstance(svg_data, bytes):
+                svg_path.write_bytes(svg_data)
+            else:
+                svg_path.write_text(str(svg_data), encoding="utf-8")
+            saved = str(svg_path)
+        self.feeds_repo.update(fid, {"icon_path": saved, "site_origin": origin})
+        return saved
+
+    def _resolve_and_store_items(self, feed: dict[str, Any], items: list[Any], *, allow_api_all: bool = False) -> int:
+        if not bool(feed.get("for_chase", True)):
+            entries = [
+                {
+                    "guid_key": it.guid_key,
+                    "raw_title": it.title,
+                    "rss_category": it.category,
+                    "pub_date": it.pub_date,
+                    "download_url": it.download_url,
+                    "enclosure_bytes": it.enclosure_bytes,
+                    "parsed": {},
+                    "tmdb_id": None,
+                    "tmdb_kind": "",
+                }
+                for it in items
+            ]
+            return self.rss_items_repo.upsert_items(int(feed["id"]), feed["name"], entries)
+
+        batch_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        known_by_guid = self.rss_items_repo.get_tmdb_by_guid_keys([it.guid_key for it in items if getattr(it, "guid_key", "")])
+        entries: list[dict[str, Any]] = []
+        for it in items:
+            if is_non_video_title(it.title, it.category):
+                continue
+            parsed = parse_torrent_title(
+                it.title,
+                site_name=feed["name"],
+                rss_category=it.category,
+                enclosure_bytes=it.enclosure_bytes,
+            )
+            if parsed.media_type == "short_drama":
+                continue
+            existing_pair = known_by_guid.get(it.guid_key)
+            if existing_pair is not None:
+                tid, tkind = existing_pair
+            else:
+                cache_k = (
+                    norm_title(parsed.title_cn),
+                    norm_title(parsed.title_en or parsed.main_title),
+                    parsed.year,
+                    int(parsed.season or 1),
+                    "movie" if parsed.media_type == "movie" else "tv",
+                )
+                resolved = batch_cache.get(cache_k)
+                if resolved is None:
+                    resolved = self.tmdb_resolver.resolve_parsed(parsed, allow_api=False)
+                    if not resolved.get("confident"):
+                        est_cat = parsed.media_type if parsed.media_type != "unknown" else "tv"
+                        sp_chk = build_spec_profile(parsed, est_cat)
+                        chase_policy = self.settings_repo.get("chase_policy")
+                        if allow_api_all or is_item_eligible_untracked(est_cat, parsed, sp_chk, chase_policy=chase_policy):
+                            resolved = self.tmdb_resolver.resolve_parsed(parsed, allow_api=True)
+                    if (cache_k[0] or cache_k[1]) and resolved.get("confident"):
+                        batch_cache[cache_k] = resolved
+                tid = int(resolved["tmdb_id"]) if resolved.get("confident") and resolved.get("tmdb_id") else None
+                tkind = str(resolved.get("tmdb_kind") or ("movie" if parsed.media_type == "movie" else "tv")) if tid else ""
+            entries.append(
+                {
+                    "guid_key": it.guid_key,
+                    "raw_title": it.title,
+                    "rss_category": it.category,
+                    "pub_date": it.pub_date,
+                    "download_url": it.download_url,
+                    "enclosure_bytes": it.enclosure_bytes,
+                    "parsed": asdict(parsed),
+                    "tmdb_id": tid,
+                    "tmdb_kind": tkind,
+                }
+            )
+        return self.rss_items_repo.upsert_items(int(feed["id"]), feed["name"], entries)
+
+    def poll_feed(self, feed_id: int, *, force: bool = False, run_after: bool = True) -> dict[str, Any]:
+        with self._poll_lock:
+            res = self._poll_feed_locked(feed_id, force=force)
+        if run_after:
+            res["auto_download"] = self._run_auto_download_cb()
+            if self._run_rss_rules_cb is not None:
+                res["rss_rules"] = self._run_rss_rules_cb()
+        return res
+
+    def _poll_feed_locked(
+        self,
+        feed_id: int,
+        *,
+        force: bool = False,
+        enforce_domain_stagger: bool = False,
+        enabled_feeds: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        feed = self.feeds_repo.get(feed_id)
+        if not feed:
+            raise ValueError("RSS 源不存在")
+
+        interval = MIN_RSS_INTERVAL_SECONDS if force else max(int(feed["interval_seconds"]), MIN_RSS_INTERVAL_SECONDS)
+        self.rss_client.check_cooldown(feed.get("last_fetched_at"), interval)
+
+        now_m = time.monotonic()
+        now_w = time.time()
+        if not force:
+            bo = self._feed_backoff.get(feed_id)
+            if bo and now_m < bo[1]:
+                raise RssCooldownError(f"退避冷却中（连续失败 {bo[0]} 次）")
+
+        dom = _domain_key(feed.get("url") or "")
+        if dom:
+            all_en = enabled_feeds if enabled_feeds is not None else self.feeds_repo.list(enabled_only=True)
+            same_site = [f for f in all_en if _domain_key(f.get("url") or "") == dom]
+            if enforce_domain_stagger:
+                if force:
+                    req_gap = float(DOMAIN_STAGGER_SECONDS)
+                elif len(same_site) >= 2:
+                    min_int = min(max(int(x.get("interval_seconds") or 600), MIN_RSS_INTERVAL_SECONDS) for x in same_site)
+                    req_gap = float(max(120, min(300, min_int // len(same_site))))
+                else:
+                    req_gap = float(DOMAIN_STAGGER_SECONDS)
+            elif len(same_site) >= 2:
+                req_gap = 30.0
+            else:
+                req_gap = 0.0
+
+            if req_gap > 0:
+                last_dom_m = self._domain_last_fetch.get(dom, 0.0)
+                if last_dom_m > 0 and (now_m - last_dom_m) < req_gap:
+                    raise RssCooldownError(f"同站点错峰等待 ({dom})")
+                for other in same_site:
+                    if int(other["id"]) == int(feed_id):
+                        continue
+                    other_ts = _parse_utc_ts(other.get("last_fetched_at"))
+                    if other_ts > 0 and 0 <= (now_w - other_ts) < req_gap:
+                        raise RssCooldownError(f"同站点持久化错峰等待 ({dom})")
+
+        if dom:
+            self._domain_last_fetch[dom] = now_m
+
+        proxy = self._global_proxy() if feed.get("use_proxy") else ""
+        try:
+            items = self.rss_client.fetch_feed(feed["url"], feed_id=feed_id, proxy=proxy or None)
+        except Exception as exc:
+            prev_errs = self._feed_backoff.get(feed_id, (0, 0.0))[0] + 1
+            delay = min(interval * (2 ** min(prev_errs, 5)), 21600)
+            self._feed_backoff[feed_id] = (prev_errs, time.monotonic() + delay)
+            self.feeds_repo.record_fetch(feed_id, status="error", error=redact_rss_secrets(str(exc)), item_count=0)
+            raise
+
+        self._feed_backoff.pop(feed_id, None)
+        if not (feed.get("icon_path") and Path(feed["icon_path"]).exists()):
+            try:
+                self.ensure_feed_icon(feed)
+            except Exception:
+                pass
+
+        self._resolve_and_store_items(feed, items)
+        self.feeds_repo.record_fetch(feed_id, status="ok", error="", item_count=len(items))
+        return {"feed": feed["name"], "fetched": len(items)}
+
+    def poll_all_feeds(self, *, force: bool = False) -> dict[str, Any]:
+        with self._poll_lock:
+            feeds = self.feeds_repo.list(enabled_only=True)
+            now_w = time.time()
+
+            def _sort_key(f: dict[str, Any]) -> tuple[int, float, int]:
+                ts = _parse_utc_ts(f.get("last_fetched_at"))
+                if ts <= 0:
+                    return (0, 0.0, int(f["id"]))
+                eff_int = max(int(f.get("interval_seconds") or 600), MIN_RSS_INTERVAL_SECONDS)
+                overdue = (now_w - ts) - eff_int
+                return (1, -overdue, int(f["id"]))
+
+            ordered_feeds = sorted(feeds, key=_sort_key)
+            fetched_total = 0
+            skipped_cooldown = 0
+            errors: list[str] = []
+
+            for feed in ordered_feeds:
+                try:
+                    res = self._poll_feed_locked(
+                        int(feed["id"]),
+                        force=force,
+                        enforce_domain_stagger=True,
+                        enabled_feeds=feeds,
+                    )
+                    fetched_total += int(res.get("fetched", 0))
+                except RssCooldownError:
+                    skipped_cooldown += 1
+                except Exception as exc:
+                    errors.append(f"{feed['name']}: {redact_rss_secrets(str(exc))}")
+
+            now_m = time.monotonic()
+            if (now_m - self._last_prune_ts) >= 86400.0:
+                self._last_prune_ts = now_m
+                try:
+                    self.rss_items_repo.prune_old(days=30, keep_per_feed=200)
+                except Exception as exc:
+                    logger.debug("清理旧 RSS 缓存失败: %s", exc)
+                if self.rss_rules_repo is not None:
+                    try:
+                        self.rss_rules_repo.prune_history(days=90, keep_per_rule=2000)
+                    except Exception as exc:
+                        logger.debug("清理旧 RSS 规则历史失败: %s", exc)
+
+        feeds_polled = len(feeds) - skipped_cooldown - len(errors)
+        if feeds_polled > 0 or force:
+            dl_res = self._run_auto_download_cb()
+            rules_res = self._run_rss_rules_cb() if self._run_rss_rules_cb is not None else {"status": "skipped"}
+        else:
+            dl_res = {"status": "idle", "reason": "no_new_feed_polled", "pushed": 0}
+            rules_res = {"status": "idle", "reason": "no_new_feed_polled", "pushed": 0}
+        return {
+            "feeds_polled": feeds_polled,
+            "skipped_cooldown": skipped_cooldown,
+            "fetched_total": fetched_total,
+            "errors": errors,
+            "auto_download": dl_res,
+            "rss_rules": rules_res,
+        }
+
+    def search_missing_via_rss(
+        self,
+        tmdb_id: int,
+        title: str = "",
+        *,
+        original_title: str = "",
+        force: bool = False,
+        tmdb_kind: str = "tv",
+    ) -> dict[str, Any]:
+        """Search existing NexusPHP RSS feeds with &search=<title> (and original_title fallback) to backfill episodes."""
+        tid = int(tmdb_id)
+        now = time.monotonic()
+        min_cd = 60.0 if force else 86400.0
+        last_ts = self._search_cooldown.get(tid)
+        if last_ts is not None and (now - last_ts) < min_cd:
+            return {"tmdb_id": tid, "skipped_cooldown": True, "fetched": 0}
+
+        cat_row = self.catalog_repo.get(tid, tmdb_kind) or self.catalog_repo.get(tid, "tv")
+        kw = (title or (cat_row or {}).get("title") or (cat_row or {}).get("original_title") or "").strip()
+        alt_kw = (original_title or (cat_row or {}).get("original_title") or "").strip()
+        if not kw:
+            return {"tmdb_id": tid, "skipped_cooldown": False, "fetched": 0, "reason": "缺少片名"}
+
+        feeds = self.feeds_repo.list(enabled_only=True)
+        fetched_total = 0
+        searched_feeds = 0
+        failed_feeds: list[dict[str, str]] = []
+
+        searchable_feeds = [
+            f for f in feeds if bool(f.get("for_chase", True)) and build_nexusphp_search_url(f["url"], kw)
+        ]
+        for idx, feed in enumerate(searchable_feeds):
+            if idx > 0:
+                time.sleep(0.8)
+            proxy = self._global_proxy() if feed.get("use_proxy") else ""
+            queries = [kw]
+            if alt_kw and alt_kw.lower() != kw.lower():
+                queries.append(alt_kw)
+            feed_ok = False
+            for q_word in queries:
+                search_url = build_nexusphp_search_url(feed["url"], q_word)
+                if not search_url:
+                    continue
+                try:
+                    items = self.rss_client.fetch_feed(search_url, feed_id=int(feed["id"]), proxy=proxy or None)
+                    feed_ok = True
+                    if items:
+                        fetched_total += self._resolve_and_store_items(feed, items, allow_api_all=True)
+                        break
+                except Exception as exc:
+                    err_s = redact_rss_secrets(str(exc))
+                    failed_feeds.append({"feed": feed["name"], "error": err_s})
+                    logger.debug("RSS 缺集补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
+                    break
+            if feed_ok:
+                searched_feeds += 1
+
+        # 0-result runs use a shorter 1h cooldown so retries aren't blocked for 24h
+        self._search_cooldown[tid] = now if fetched_total > 0 else (now - (86400.0 - 3600.0))
+
+        dl_res = None
+        sub = self.subs_repo.get(tid, tmdb_kind) or self.subs_repo.get(tid, "tv")
+        if fetched_total > 0 and sub and sub["status"] in ("active", "completed"):
+            dl_res = self._run_auto_download_cb(only_tmdb=(tid, sub["tmdb_kind"]))
+
+        return {
+            "tmdb_id": tid,
+            "keyword": kw,
+            "searched_feeds": searched_feeds,
+            "failed_feeds": failed_feeds,
+            "fetched": fetched_total,
+            "skipped_cooldown": False,
+            "auto_download": dl_res,
+        }

@@ -1,0 +1,771 @@
+"""Combined Chinese + English + Year TMDB dual-scoring resolver and poster cache."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from app.clients.tmdb import TmdbClient
+from app.db.repositories import EmbyRepo, SettingsRepo, TmdbCatalogRepo, TmdbMappingsRepo
+from app.domain.models import ParsedTorrent, norm_title
+from app.domain.parser import is_valid_title_alias
+
+logger = logging.getLogger(__name__)
+
+
+def classify_tmdb_category(
+    tmdb_kind: str,
+    genre_ids: list[int],
+    parsed_media_type: str = "",
+    *,
+    origin_country: list[str] | None = None,
+    original_language: str = "",
+) -> str:
+    """Classify media into one of tv | anime | donghua | variety | doc | movie."""
+    if tmdb_kind == "movie" or parsed_media_type == "movie":
+        return "movie"
+    gset = {int(g) for g in genre_ids if str(g).isdigit()}
+    if 16 in gset or parsed_media_type in ("anime", "donghua"):
+        countries = {str(c).upper() for c in (origin_country or []) if c}
+        lang = (original_language or "").strip().lower()
+        if (countries & {"CN", "TW", "HK"}) or lang in ("zh", "cn"):
+            return "donghua"
+        if "JP" in countries or lang == "ja":
+            return "anime"
+        if parsed_media_type == "donghua":
+            return "donghua"
+        return "anime"
+    if parsed_media_type == "doc" or 99 in gset:
+        return "doc"
+    if parsed_media_type == "variety" or (10764 in gset or 10767 in gset):
+        return "variety"
+    return "tv"
+
+
+class TmdbResolver:
+    """Resolve PT titles & filenames to TMDB using CN+EN+Year dual verification."""
+
+    _MISS_TTL_SEC = 21600.0
+
+    def __init__(
+        self,
+        *,
+        settings_repo: SettingsRepo,
+        catalog_repo: TmdbCatalogRepo,
+        mappings_repo: TmdbMappingsRepo,
+        emby_repo: EmbyRepo,
+        posters_dir: Path,
+    ) -> None:
+        self.settings_repo = settings_repo
+        self.catalog_repo = catalog_repo
+        self.mappings_repo = mappings_repo
+        self.emby_repo = emby_repo
+        self.posters_dir = posters_dir
+
+        self._lock = threading.RLock()
+        self._loaded = False
+        self._mappings: dict[str, dict[str, Any]] = {}
+        self._catalog: dict[tuple[int, str], dict[str, Any]] = {}
+        self._catalog_by_norm: dict[str, list[dict[str, Any]]] = {}
+        self._emby_by_norm: dict[str, list[dict[str, Any]]] = {}
+        self._emby_by_tmdb: dict[int, dict[str, Any]] = {}
+        self._miss_cache: dict[tuple[str, str, int | None], tuple[float, dict[str, Any]]] = {}
+        self._seasons_meta_attempted: set[int] = set()
+        self._poster_sem = threading.BoundedSemaphore(6)
+
+    def clear_miss_cache(self) -> None:
+        with self._lock:
+            self._miss_cache.clear()
+            self._seasons_meta_attempted.clear()
+
+    def get_proxy_url(self) -> str:
+        return (self.settings_repo.get("proxy").get("url") or "").strip()
+
+    def get_tmdb_client(self) -> TmdbClient | None:
+        cfg = self.settings_repo.get("tmdb")
+        key = (cfg.get("api_key") or "").strip()
+        if not key:
+            return None
+        return TmdbClient(
+            api_key=key,
+            proxy=self.get_proxy_url(),
+            language=cfg.get("language", "zh-CN"),
+        )
+
+    def ensure_loaded(self) -> None:
+        with self._lock:
+            if not self._loaded:
+                self.refresh_indexes()
+
+    def refresh_indexes(self) -> None:
+        raw_mappings = self.mappings_repo.list_map()
+        mappings = {
+            k: v
+            for k, v in raw_mappings.items()
+            if (v.get("source") == "manual") or is_valid_title_alias(k.split(":", 1)[0])
+        }
+        cat_rows = self.catalog_repo.list_all()
+        emby_rows = self.emby_repo.list_series()
+
+        catalog: dict[tuple[int, str], dict[str, Any]] = {}
+        cat_by_norm: dict[str, list[dict[str, Any]]] = {}
+        for row in cat_rows:
+            key = (int(row["tmdb_id"]), row["tmdb_kind"])
+            catalog[key] = row
+            seen_nk: set[str] = set()
+            valid_aliases = [a for a in (row.get("aliases") or []) if is_valid_title_alias(a)]
+            for nm in (row.get("title"), row.get("original_title"), *valid_aliases):
+                nk = norm_title(nm or "")
+                if nk and nk not in seen_nk:
+                    seen_nk.add(nk)
+                    cat_by_norm.setdefault(nk, []).append(row)
+
+        emby_by_tmdb: dict[int, dict[str, Any]] = {}
+        emby_by_norm: dict[str, list[dict[str, Any]]] = {}
+        for s in emby_rows:
+            tid = s.get("tmdb_id")
+            if tid is not None and int(tid) not in emby_by_tmdb:
+                emby_by_tmdb[int(tid)] = s
+            seen_emby_nk: set[str] = set()
+            for nm in (s.get("title"), s.get("original_title")):
+                nk = norm_title(nm or "")
+                if nk and nk not in seen_emby_nk:
+                    seen_emby_nk.add(nk)
+                    emby_by_norm.setdefault(nk, []).append(s)
+
+        with self._lock:
+            self._mappings = mappings
+            self._catalog = catalog
+            self._catalog_by_norm = cat_by_norm
+            self._emby_by_norm = emby_by_norm
+            self._emby_by_tmdb = emby_by_tmdb
+            self._loaded = True
+
+    def _pick_by_year(self, rows: list[dict[str, Any]], year: int | None, *, season: int = 1) -> dict[str, Any] | None:
+        if len(rows) == 1:
+            return rows[0]
+        if year:
+            exact_yr = [r for r in rows if r.get("year") and abs(int(r["year"]) - year) <= 1]
+            if len(exact_yr) == 1:
+                return exact_yr[0]
+            if season >= 2:
+                prior = [r for r in rows if r.get("year") and int(r["year"]) <= year]
+                if len(prior) == 1:
+                    return prior[0]
+        return None
+
+    def resolve_parsed(
+        self,
+        parsed: ParsedTorrent,
+        *,
+        allow_api: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve parsed PT item to TMDB using CN aliases, EN filename title, and year."""
+        self.ensure_loaded()
+        cn_list = [x.strip() for x in parsed.cn_aliases if x and x.strip()]
+        if parsed.title_cn and parsed.title_cn not in cn_list:
+            cn_list.insert(0, parsed.title_cn)
+        en_title = (parsed.title_en or "").strip()
+        if not en_title and not cn_list and parsed.main_title:
+            en_title = parsed.main_title.strip()
+
+        queries = [q for q in dict.fromkeys([*cn_list, en_title]) if q]
+        if not queries:
+            return {
+                "confident": False,
+                "tmdb_id": None,
+                "tmdb_kind": "tv",
+                "category": "tv",
+                "title": parsed.raw_title,
+                "poster_path": "",
+                "source": "none",
+                "reason": "缺少可识别片名",
+                "candidates": [],
+            }
+
+        norm_cn = {norm_title(c) for c in cn_list if norm_title(c) and is_valid_title_alias(c)}
+        norm_en = norm_title(en_title)
+        norm_all = [
+            nk
+            for q in queries
+            for nk in (norm_title(q),)
+            if nk and is_valid_title_alias(q)
+        ]
+        season = int(parsed.season or 1)
+        is_movie = parsed.media_type == "movie"
+        tmdb_kind = "movie" if is_movie else "tv"
+
+        with self._lock:
+            # 1. Learned mappings (year-qualified key first, then bare normalized title)
+            if parsed.year:
+                for nq in norm_all:
+                    mp = self._mappings.get(f"{nq}:{parsed.year}")
+                    if mp and mp.get("tmdb_id"):
+                        tid = int(mp["tmdb_id"])
+                        mk = mp.get("tmdb_kind") or tmdb_kind
+                        cat_row = self._catalog.get((tid, mk))
+                        eff_cat = (
+                            mp["category"]
+                            if mp.get("source") == "manual" and mp.get("category")
+                            else (cat_row or {}).get("category") or mp.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv")
+                        )
+                        return {
+                            "confident": True,
+                            "tmdb_id": tid,
+                            "tmdb_kind": mk,
+                            "category": eff_cat,
+                            "title": (cat_row or {}).get("title") or mp.get("tmdb_name") or mp.get("title_cn") or queries[0],
+                            "poster_path": (cat_row or {}).get("poster_path") or "",
+                            "source": f"mapping:{mp.get('source', 'manual')}",
+                            "reason": "",
+                            "candidates": [],
+                        }
+            for nq in norm_all:
+                mp = self._mappings.get(nq)
+                if mp and mp.get("tmdb_id"):
+                    tid = int(mp["tmdb_id"])
+                    mk = mp.get("tmdb_kind") or tmdb_kind
+                    cat_row = self._catalog.get((tid, mk))
+                    cat_year = (cat_row or {}).get("year")
+                    if (
+                        parsed.year
+                        and cat_year
+                        and abs(int(cat_year) - int(parsed.year)) > 1
+                        and not (mp.get("source") == "manual" and int(cat_year) <= int(parsed.year))
+                        and not (season >= 2 and int(cat_year) <= int(parsed.year))
+                        and not (season == 1 and max(parsed.episodes or [0]) >= 25 and int(cat_year) <= int(parsed.year))
+                    ):
+                        continue
+                    eff_cat = (
+                        mp["category"]
+                        if mp.get("source") == "manual" and mp.get("category")
+                        else (cat_row or {}).get("category") or mp.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv")
+                    )
+                    return {
+                        "confident": True,
+                        "tmdb_id": tid,
+                        "tmdb_kind": mk,
+                        "category": eff_cat,
+                        "title": (cat_row or {}).get("title") or mp.get("tmdb_name") or mp.get("title_cn") or queries[0],
+                        "poster_path": (cat_row or {}).get("poster_path") or "",
+                        "source": f"mapping:{mp.get('source', 'manual')}",
+                        "reason": "",
+                        "candidates": [],
+                    }
+
+            # 2. Local TMDB catalog cache
+            for nq in norm_all:
+                hits = self._catalog_by_norm.get(nq) or []
+                if hits:
+                    picked = self._pick_by_year(hits, parsed.year, season=season)
+                    if picked:
+                        return {
+                            "confident": True,
+                            "tmdb_id": int(picked["tmdb_id"]),
+                            "tmdb_kind": picked["tmdb_kind"],
+                            "category": picked.get("category") or "tv",
+                            "title": picked.get("title") or queries[0],
+                            "poster_path": picked.get("poster_path") or "",
+                            "source": "catalog",
+                            "reason": "",
+                            "candidates": [],
+                        }
+
+            # 3. Emby library snapshot
+            for nq in norm_all:
+                rows = [r for r in (self._emby_by_norm.get(nq) or []) if r.get("tmdb_id") is not None]
+                if rows:
+                    picked = self._pick_by_year(rows, parsed.year, season=season)
+                    if picked:
+                        tid = int(picked["tmdb_id"])
+                        cat_row = self._catalog.get((tid, tmdb_kind))
+                        return {
+                            "confident": True,
+                            "tmdb_id": tid,
+                            "tmdb_kind": tmdb_kind,
+                            "category": (cat_row or {}).get("category") or picked.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv"),
+                            "title": (cat_row or {}).get("title") or picked["title"],
+                            "poster_path": (cat_row or {}).get("poster_path") or "",
+                            "source": "emby",
+                            "reason": "",
+                            "candidates": [],
+                        }
+
+        if not allow_api:
+            return {
+                "confident": False,
+                "tmdb_id": None,
+                "tmdb_kind": tmdb_kind,
+                "category": parsed.media_type if parsed.media_type != "unknown" else "tv",
+                "title": cn_list[0] if cn_list else en_title,
+                "poster_path": "",
+                "source": "local_miss",
+                "reason": "待联网识别",
+                "candidates": [],
+            }
+
+        miss_key = (
+            norm_title(cn_list[0] if cn_list else en_title) or "|".join(norm_all),
+            tmdb_kind,
+            parsed.year,
+        )
+        now_m = time.monotonic()
+        with self._lock:
+            cached_miss = self._miss_cache.get(miss_key)
+            if cached_miss and (now_m - cached_miss[0]) < self._MISS_TTL_SEC:
+                return dict(cached_miss[1])
+
+        tmdb = self.get_tmdb_client()
+        if tmdb is None:
+            return {
+                "confident": False,
+                "tmdb_id": None,
+                "tmdb_kind": tmdb_kind,
+                "category": parsed.media_type if parsed.media_type != "unknown" else "tv",
+                "title": cn_list[0] if cn_list else en_title,
+                "poster_path": "",
+                "source": "no_tmdb",
+                "reason": "未配置 TMDB API Key",
+                "candidates": [],
+            }
+
+        # 4. Dual-query TMDB (Chinese + Year AND English filename title)
+        confident, scored = self._search_and_score(
+            tmdb,
+            parsed,
+            target_kind=tmdb_kind,
+            cn_list=cn_list,
+            en_title=en_title,
+            norm_cn=norm_cn,
+            norm_en=norm_en,
+            season=season,
+        )
+        if (
+            not confident
+            and tmdb_kind == "tv"
+            and parsed.season is None
+            and not parsed.episodes
+            and not parsed.is_complete_pack
+        ):
+            m_conf, m_scored = self._search_and_score(
+                tmdb,
+                parsed,
+                target_kind="movie",
+                cn_list=cn_list,
+                en_title=en_title,
+                norm_cn=norm_cn,
+                norm_en=norm_en,
+                season=1,
+            )
+            if m_conf:
+                tmdb_kind = "movie"
+                confident = True
+                scored = m_scored
+            elif m_scored:
+                scored = sorted([*scored, *m_scored], key=lambda x: (x[0], float(x[3].get("popularity") or 0.0)), reverse=True)
+
+        if not scored:
+            miss_res = {
+                "confident": False,
+                "tmdb_id": None,
+                "tmdb_kind": tmdb_kind,
+                "category": parsed.media_type if parsed.media_type != "unknown" else "tv",
+                "title": cn_list[0] if cn_list else en_title,
+                "poster_path": "",
+                "source": "tmdb",
+                "reason": "TMDB 无匹配结果",
+                "candidates": [],
+            }
+            with self._lock:
+                self._miss_cache[miss_key] = (time.monotonic(), miss_res)
+            return dict(miss_res)
+
+        top_score, _, top_cand, top_raw = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else -999
+        if not confident:
+            ambig_res = {
+                "confident": False,
+                "tmdb_id": None,
+                "tmdb_kind": tmdb_kind,
+                "category": parsed.media_type if parsed.media_type != "unknown" else "tv",
+                "title": cn_list[0] if cn_list else en_title,
+                "poster_path": "",
+                "source": "tmdb_ambiguous",
+                "reason": f"TMDB 候选分值接近 ({top_score} vs {second_score})，需人工确认",
+                "candidates": [c for _, _, c, _ in scored[:5]],
+            }
+            with self._lock:
+                self._miss_cache[miss_key] = (time.monotonic(), ambig_res)
+            return dict(ambig_res)
+
+        safe_extra_aliases = [q for q in queries if is_valid_title_alias(q)]
+        saved = self._fetch_and_store_catalog(
+            tmdb=tmdb,
+            tmdb_id=int(top_cand["tmdb_id"]),
+            tmdb_kind=tmdb_kind,
+            parsed_media_type=parsed.media_type,
+            fallback_raw=top_raw,
+            extra_aliases=safe_extra_aliases,
+        )
+        for q in [cn_list[0] if cn_list else "", en_title, saved["title"], saved["original_title"]]:
+            if not is_valid_title_alias(q):
+                continue
+            nk = norm_title(q)
+            if nk:
+                self.mappings_repo.upsert(
+                    norm_key=nk,
+                    tmdb_id=saved["tmdb_id"],
+                    tmdb_kind=saved["tmdb_kind"],
+                    category=saved["category"],
+                    tmdb_name=saved["title"],
+                    title_cn=cn_list[0] if cn_list else saved["title"],
+                    title_en=en_title or saved["original_title"],
+                    source="auto",
+                )
+        self.refresh_indexes()
+        return {
+            "confident": True,
+            "tmdb_id": saved["tmdb_id"],
+            "tmdb_kind": saved["tmdb_kind"],
+            "category": saved["category"],
+            "title": saved["title"],
+            "poster_path": saved["poster_path"],
+            "source": "tmdb",
+            "reason": "",
+            "candidates": [c for _, _, c, _ in scored[:5]],
+        }
+
+    def _search_and_score(
+        self,
+        tmdb: TmdbClient,
+        parsed: ParsedTorrent,
+        *,
+        target_kind: str,
+        cn_list: list[str],
+        en_title: str,
+        norm_cn: set[str],
+        norm_en: str,
+        season: int,
+    ) -> tuple[bool, list[tuple[int, int, dict[str, Any], dict[str, Any]]]]:
+        is_movie = target_kind == "movie"
+        pool: dict[int, dict[str, Any]] = {}
+        en_hit_ids: set[int] = set()
+        search_queries: list[tuple[str, int | None]] = []
+        is_long_donghua = (not is_movie) and season == 1 and max(parsed.episodes or [0]) >= 25
+        search_year = parsed.year if (is_movie or (season == 1 and not is_long_donghua)) else None
+        for q in cn_list[:2]:
+            search_queries.append((q, search_year))
+        if en_title and en_title not in cn_list:
+            search_queries.append((en_title, search_year))
+
+        for q, yr in search_queries:
+            try:
+                raw_res = tmdb.search_movie(q, year=yr) if is_movie else tmdb.search_tv(q, year=yr)
+            except Exception as exc:
+                logger.warning("TMDB 搜索失败 (%s/%s): %s", target_kind, q, exc)
+                continue
+            is_en_q = q == en_title and q not in cn_list
+            for r in raw_res[:6]:
+                rid = int(r["id"])
+                if is_en_q:
+                    en_hit_ids.add(rid)
+                if rid not in pool:
+                    pool[rid] = r
+            if len(pool) == 1 and q in cn_list:
+                only_r = next(iter(pool.values()))
+                only_name = (only_r.get("title" if is_movie else "name") or "").strip()
+                if norm_title(only_name) == norm_title(q):
+                    break
+
+        if not pool:
+            return False, []
+
+        scored: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
+        for rid, r in pool.items():
+            name = (r.get("title" if is_movie else "name") or "").strip()
+            orig = (r.get("original_title" if is_movie else "original_name") or "").strip()
+            air = (r.get("release_date" if is_movie else "first_air_date") or "")[:4]
+            cand_yr = int(air) if air.isdigit() else None
+            gids = list(r.get("genre_ids") or [])
+
+            n_name = norm_title(name)
+            n_orig = norm_title(orig)
+            pts = 0
+            title_pts = 0
+
+            if n_name and n_name in norm_cn:
+                title_pts += 65
+            elif any(
+                len(nq) >= 2
+                and len(n_name) >= 2
+                and (min(len(nq), len(n_name)) >= 3 or min(len(nq), len(n_name)) / max(len(nq), len(n_name)) >= 0.5)
+                and (nq in n_name or n_name in nq)
+                for nq in norm_cn
+            ):
+                title_pts += 30
+
+            if norm_en:
+                if norm_en == n_orig or norm_en == n_name:
+                    title_pts += 60
+                elif len(norm_en) >= 4 and (
+                    (
+                        len(n_orig) >= 4
+                        and min(len(norm_en), len(n_orig)) / max(len(norm_en), len(n_orig)) >= 0.5
+                        and (norm_en in n_orig or n_orig in norm_en)
+                    )
+                    or (
+                        len(n_name) >= 4
+                        and min(len(norm_en), len(n_name)) / max(len(norm_en), len(n_name)) >= 0.5
+                        and (norm_en in n_name or n_name in norm_en)
+                    )
+                ):
+                    title_pts += 25
+
+            if rid in en_hit_ids and 0 < title_pts < 55:
+                title_pts += 30
+
+            pts += title_pts
+
+            if parsed.year and cand_yr:
+                if (season == 1 or is_movie) and not is_long_donghua:
+                    if abs(cand_yr - parsed.year) <= 1:
+                        pts += 30
+                    elif abs(cand_yr - parsed.year) >= 3:
+                        pts -= 15
+                else:
+                    if cand_yr <= parsed.year:
+                        pts += 15
+                    else:
+                        pts -= 25
+
+            est_cat = classify_tmdb_category(
+                target_kind,
+                gids,
+                parsed.media_type,
+                origin_country=r.get("origin_country"),
+                original_language=r.get("original_language") or "",
+            )
+            if parsed.media_type != "unknown" and est_cat == parsed.media_type:
+                pts += 15
+
+            cand_summary = {
+                "tmdb_id": rid,
+                "tmdb_kind": target_kind,
+                "category": est_cat,
+                "name": name,
+                "original_name": orig,
+                "year": cand_yr,
+                "poster_path": r.get("poster_path") or "",
+                "overview": (r.get("overview") or "")[:120],
+            }
+            scored.append((pts, title_pts, cand_summary, r))
+
+        scored.sort(key=lambda x: (x[0], float(x[3].get("popularity") or 0.0)), reverse=True)
+        top_score, top_title_pts, _, _ = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else -999
+        confident = top_title_pts >= 55 and (
+            top_score >= 85
+            or (top_score >= 60 and (len(scored) == 1 or top_score - second_score >= 25))
+        )
+        return confident, scored
+
+    def _fetch_and_store_catalog(
+        self,
+        *,
+        tmdb: TmdbClient | None,
+        tmdb_id: int,
+        tmdb_kind: str,
+        parsed_media_type: str = "",
+        fallback_raw: dict[str, Any] | None = None,
+        extra_aliases: list[str] | None = None,
+    ) -> dict[str, Any]:
+        is_movie = tmdb_kind == "movie"
+        details: dict[str, Any] = {}
+        if tmdb is not None:
+            try:
+                details = tmdb.get_movie_details(tmdb_id) if is_movie else tmdb.get_tv_details(tmdb_id)
+            except Exception as exc:
+                logger.debug("TMDB 详情拉取失败 (%s/%s): %s", tmdb_kind, tmdb_id, exc)
+
+        fb = fallback_raw or {}
+        title = details.get("title" if is_movie else "name") or fb.get("title" if is_movie else "name") or f"TMDB {tmdb_id}"
+        orig = details.get("original_title" if is_movie else "original_name") or fb.get("original_title" if is_movie else "original_name") or ""
+        air = details.get("release_date" if is_movie else "first_air_date") or fb.get("release_date" if is_movie else "first_air_date") or ""
+        year = int(air[:4]) if air[:4].isdigit() else None
+        genres = [int(g["id"]) for g in (details.get("genres") or []) if g.get("id")]
+        if not genres and fb.get("genre_ids"):
+            genres = [int(x) for x in fb["genre_ids"]]
+        origin_country = details.get("origin_country") or fb.get("origin_country") or []
+        original_language = details.get("original_language") or fb.get("original_language") or ""
+        category = classify_tmdb_category(
+            tmdb_kind,
+            genres,
+            parsed_media_type,
+            origin_country=origin_country,
+            original_language=original_language,
+        )
+        alt = [a.get("title") for a in ((details.get("alternative_titles") or {}).get("results") or []) if a.get("title")]
+        safe_extra = [a for a in (extra_aliases or []) if is_valid_title_alias(a)]
+        aliases = [a for a in dict.fromkeys([title, orig, *safe_extra, *alt]) if a]
+        status = details.get("status") or ""
+        existing = self.catalog_repo.get(tmdb_id, tmdb_kind)
+
+        seasons_meta: dict[str, Any] = {}
+        if not is_movie and details:
+            s_counts: dict[str, int] = {}
+            s_dates: dict[str, str] = {}
+            for s_item in details.get("seasons") or []:
+                sn = int(s_item.get("season_number") or 0)
+                ec = int(s_item.get("episode_count") or 0)
+                if sn >= 1 and ec > 0:
+                    s_counts[str(sn)] = ec
+                    if s_item.get("air_date"):
+                        s_dates[str(sn)] = str(s_item["air_date"])
+            if s_counts:
+                seasons_meta["counts"] = s_counts
+                if s_dates:
+                    seasons_meta["air_dates"] = s_dates
+            last_ep = details.get("last_episode_to_air") or {}
+            if int(last_ep.get("season_number") or 0) >= 1 and int(last_ep.get("episode_number") or 0) >= 1:
+                seasons_meta["last_aired"] = {
+                    "season": int(last_ep["season_number"]),
+                    "episode": int(last_ep["episode_number"]),
+                }
+            next_ep = details.get("next_episode_to_air") or {}
+            if int(next_ep.get("season_number") or 0) >= 1 and int(next_ep.get("episode_number") or 0) >= 1:
+                seasons_meta["next_aired"] = {
+                    "season": int(next_ep["season_number"]),
+                    "episode": int(next_ep["episode_number"]),
+                }
+
+        return self.catalog_repo.upsert(
+            {
+                "tmdb_id": tmdb_id,
+                "tmdb_kind": tmdb_kind,
+                "category": category,
+                "title": title,
+                "original_title": orig,
+                "aliases": aliases,
+                "year": year,
+                "poster_path": details.get("poster_path") or fb.get("poster_path") or "",
+                "overview": details.get("overview") or fb.get("overview") or "",
+                "status": status,
+                "is_ended": status in ("Ended", "Canceled") or is_movie,
+                "genres": genres,
+                "number_of_seasons": int(details.get("number_of_seasons") or (1 if is_movie else 0)),
+                "seasons_meta": seasons_meta or ((existing or {}).get("seasons_meta") or {}),
+                "aired_episodes": existing.get("aired_episodes", []) if existing else [],
+            }
+        )
+
+    def ensure_seasons_meta(
+        self,
+        tmdb_id: int,
+        tmdb_kind: str = "tv",
+        parsed_media_type: str = "",
+    ) -> dict[str, Any] | None:
+        cat_row = self.catalog_repo.get(int(tmdb_id), tmdb_kind)
+        if tmdb_kind != "tv":
+            return cat_row
+        meta = (cat_row or {}).get("seasons_meta") or {}
+        if isinstance(meta, dict) and meta.get("counts"):
+            return cat_row
+        tid_int = int(tmdb_id)
+        with self._lock:
+            if tid_int in self._seasons_meta_attempted:
+                return cat_row
+            self._seasons_meta_attempted.add(tid_int)
+        tmdb = self.get_tmdb_client()
+        if tmdb is None:
+            return cat_row
+        try:
+            return self._fetch_and_store_catalog(
+                tmdb=tmdb,
+                tmdb_id=tid_int,
+                tmdb_kind="tv",
+                parsed_media_type=parsed_media_type,
+            )
+        except Exception:
+            return cat_row
+
+    def learn_manual_mapping(
+        self,
+        *,
+        norm_keys: list[str],
+        tmdb_id: int,
+        tmdb_kind: str = "tv",
+        category: str = "",
+        title_cn: str = "",
+        title_en: str = "",
+        tmdb_name: str = "",
+        year: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist manual user TMDB binding so all future RSS & torrents match automatically."""
+        tmdb = self.get_tmdb_client()
+        saved = self._fetch_and_store_catalog(
+            tmdb=tmdb,
+            tmdb_id=int(tmdb_id),
+            tmdb_kind=tmdb_kind,
+            parsed_media_type=category,
+            fallback_raw={"name": tmdb_name or title_cn, "title": tmdb_name or title_cn, "original_name": title_en},
+            extra_aliases=[title_cn, title_en],
+        )
+        eff_cat = category or saved["category"]
+        if category and saved["category"] != category:
+            saved = self.catalog_repo.upsert({**saved, "category": category})
+
+        base_keys = [k for k in [*norm_keys, norm_title(saved["title"]), norm_title(saved["original_title"])] if k]
+        year_keys = [f"{k}:{int(year)}" for k in base_keys if ":" not in k] if year else []
+        all_keys = list(dict.fromkeys([*year_keys, *base_keys]))
+        for nk in all_keys:
+            self.mappings_repo.upsert(
+                norm_key=nk,
+                tmdb_id=int(tmdb_id),
+                tmdb_kind=tmdb_kind,
+                category=eff_cat,
+                tmdb_name=saved["title"],
+                title_cn=title_cn or saved["title"],
+                title_en=title_en or saved["original_title"],
+                source="manual",
+            )
+        self.clear_miss_cache()
+        self.refresh_indexes()
+        return {"tmdb_id": int(tmdb_id), "tmdb_kind": tmdb_kind, "category": eff_cat, "title": saved["title"], "poster_path": saved["poster_path"]}
+
+    def clear_manual_mappings(self, norm_keys: list[str]) -> int:
+        deleted = self.mappings_repo.delete_by_norm_keys(norm_keys)
+        self.clear_miss_cache()
+        self.refresh_indexes()
+        return deleted
+
+    def get_cached_poster(self, poster_path: str) -> tuple[bytes, str] | None:
+        clean = "/" + (poster_path or "").lstrip("/")
+        if clean == "/" or ".." in clean:
+            return None
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", clean.lstrip("/"))
+        self.posters_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = self.posters_dir / safe_name
+        if cache_file.exists() and cache_file.stat().st_size > 100:
+            ct = "image/png" if safe_name.lower().endswith(".png") else "image/jpeg"
+            return cache_file.read_bytes(), ct
+        tmdb = self.get_tmdb_client()
+        if tmdb is None:
+            return None
+        acquired = self._poster_sem.acquire(timeout=4.0)
+        if not acquired:
+            return None
+        try:
+            res = tmdb.fetch_poster_bytes(clean)
+        finally:
+            self._poster_sem.release()
+        if not res:
+            return None
+        data, ct = res
+        tmp_file = self.posters_dir / f".{safe_name}.tmp"
+        tmp_file.write_bytes(data)
+        tmp_file.replace(cache_file)
+        return data, ct

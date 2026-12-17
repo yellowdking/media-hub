@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Media Hub</title>
+  <link rel="stylesheet" href="/static/app.css?v=26" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <span class="brand-mark">MH</span>
+        <span class="brand-name">Media Hub</span>
+      </div>
+      <nav class="side-nav" id="sideNav">
+        <button class="side-item active" data-view="home">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="9" rx="1.5"/><rect x="3" y="15" width="7" height="6" rx="1.5"/><rect x="14" y="15" width="7" height="6" rx="1.5"/></svg>
+          <span>首页</span>
+        </button>
+        <button class="side-item" data-view="following">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+          <span>已追更</span>
+        </button>
+        <button class="side-item" data-view="rss">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>
+          <span>RSS订阅源</span>
+        </button>
+        <button class="side-item" data-view="downloader">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          <span>下载器管理</span>
+        </button>
+        <button class="side-item" data-view="library">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>媒体库管理</span>
+        </button>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="sideModePill" class="tag tag-warn">观察模式</div>
+        <div class="row" style="justify-content:space-between;margin-top:8px">
+          <span id="sideVersion" class="muted" style="font-size:11px"></span>
+          <button id="sideLogoutBtn" class="btn btn-xs hidden" onclick="doLogout()">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="view-title" id="viewTitle">首页</h1>
+          <button id="healthDotBtn" class="health-dot-btn" onclick="openHealthDrawer()" title="系统状态">
+            <span id="healthDot" class="dot dot-ok"></span>
+            <span id="healthTxt">正常</span>
+          </button>
+        </div>
+        <div class="topbar-right" id="topbarActions"></div>
+      </header>
+      <main class="content" id="viewContent"></main>
+    </div>
+  </div>
+
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" onclick="closeDrawer()"></div>
+  <aside id="drawerPanel" class="drawer hidden">
+    <div class="drawer-head">
+      <h3 id="drawerTitle"></h3>
+      <button class="icon-btn" onclick="closeDrawer()">×</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js?v=26"></script>
+</body>
+</html>

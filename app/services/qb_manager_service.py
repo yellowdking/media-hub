@@ -1,0 +1,635 @@
+"""qBittorrent multi-client automation (delayed start + TMDB hold gate, seeding timers, post-complete move)."""
+
+import logging
+import random
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from app.clients.qbittorrent import QbClientPool
+from app.db.repositories import DownloadsRepo, PendingIdentRepo, QbRepo, SettingsRepo
+from app.domain.delete_rule_matcher import (
+    evaluate_delete_rule_on_torrent,
+    sort_matched_torrents,
+    validate_delete_rule_payload,
+)
+from app.domain.models import norm_title
+from app.domain.parser import parse_torrent_title
+from app.domain.renamer_logic import has_tmdb_tag
+from app.domain.target_scope import (
+    check_disk_space_ok,
+    is_torrent_in_chase_scope,
+    list_chase_targets,
+    logical_mount_root,
+    measure_target_free_bytes,
+)
+from app.services.tmdb_resolver import TmdbResolver
+
+logger = logging.getLogger(__name__)
+TZ_UTC8 = timezone(timedelta(hours=8))
+SEEDING_STATES = {"uploading", "stalledUP", "queuedUP", "forcedUP", "checkingUP"}
+_STOPPED_STATES = {"stoppedDL", "pausedDL", "stoppedUP", "pausedUP"}
+_DEAD_TRACKER_RE = re.compile(
+    r"torrent\s+not\s+exists?|torrent\s+does\s+not\s+exist|torrent\s+not\s+found"
+    r"|unregistered\s+torrent|torrent\s+(?:is\s+)?(?:not\s+registered|unregistered|deleted|has\s+been\s+deleted|banned)"
+    r"|deleted\s+torrent|info[_\s-]?hash\s+not\s+found|unknown\s+torrent"
+    r"|种子不存在|种子已被?删除|种子未注册|未注册的?种子|无效的?种子",
+    re.IGNORECASE,
+)
+
+
+def detect_dead_tracker_message(trackers: list[Any]) -> str | None:
+    """Return fatal tracker error message when real trackers confirm the torrent was deleted/unregistered."""
+    real_trackers: list[tuple[int, str]] = []
+    for tr in trackers or []:
+        url = str(tr.get("url", "") if isinstance(tr, dict) else getattr(tr, "url", "") or "")
+        tier = int((tr.get("tier", 0) if isinstance(tr, dict) else getattr(tr, "tier", 0)) or 0)
+        if tier < 0 or url.startswith("**"):
+            continue
+        status = int((tr.get("status", 0) if isinstance(tr, dict) else getattr(tr, "status", 0)) or 0)
+        msg = str((tr.get("msg", "") if isinstance(tr, dict) else getattr(tr, "msg", "")) or "").strip()
+        real_trackers.append((status, msg))
+
+    if not real_trackers:
+        return None
+    if any(st == 2 for st, _ in real_trackers):
+        return None
+    for st, msg in real_trackers:
+        if st == 4 and msg and _DEAD_TRACKER_RE.search(msg):
+            return msg
+    return None
+
+
+class QbManagerService:
+    """Replicate localqbmanager.py with TMDB identification pause-hold, dead-tracker cleanup, and Dry-Run protection."""
+
+    def __init__(
+        self,
+        settings_repo: SettingsRepo,
+        qb_repo: QbRepo,
+        qb_pool: QbClientPool,
+        *,
+        pending_ident_repo: PendingIdentRepo | None = None,
+        tmdb_resolver: TmdbResolver | None = None,
+        downloads_repo: DownloadsRepo | None = None,
+        renamer_service: Any = None,
+    ) -> None:
+        self.settings_repo = settings_repo
+        self.qb_repo = qb_repo
+        self.qb_pool = qb_pool
+        self.pending_ident_repo = pending_ident_repo
+        self.tmdb_resolver = tmdb_resolver
+        self.downloads_repo = downloads_repo
+        self.renamer_service = renamer_service
+        self._checked_hashes: set[str] = set()
+        self._delete_match_since: dict[tuple[int, str, str], float] = {}
+        self._cycle_lock = threading.Lock()
+        self.last_tracker_errors: dict[str, str] = {}
+        self.last_disk_warning: str = ""
+
+    def clear_checked_cache(self) -> None:
+        self._checked_hashes.clear()
+
+    def _should_hold_for_tmdb(
+        self,
+        client_name: str,
+        torrent: Any,
+        client_cfg: dict[str, Any] | None = None,
+    ) -> bool:
+        t_hash = str(getattr(torrent, "hash", "") or "")
+        t_name = str(getattr(torrent, "name", "") or "")
+        if not t_hash or not t_name:
+            return False
+
+        if has_tmdb_tag(t_name) or t_hash in self._checked_hashes:
+            if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
+                self.pending_ident_repo.dismiss_by_hash(t_hash)
+            return False
+
+        # Unify identification ledger: never re-hold a hash already pushed with a TMDB ID
+        if self.downloads_repo is not None:
+            dl_rec = self.downloads_repo.find_by_hash(t_hash)
+            if dl_rec and dl_rec.get("tmdb_id"):
+                self._checked_hashes.add(t_hash)
+                if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
+                    self.pending_ident_repo.dismiss_by_hash(t_hash)
+                return False
+
+        # Check inner torrent files for existing -[tmdb=ID] pre-rename marker
+        if client_cfg and getattr(self.qb_pool, "list_torrent_files", None):
+            try:
+                inner_files = self.qb_pool.list_torrent_files(client_cfg, t_hash)
+                if any(has_tmdb_tag(str(getattr(f, "name", "") or "")) for f in inner_files):
+                    self._checked_hashes.add(t_hash)
+                    if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
+                        self.pending_ident_repo.dismiss_by_hash(t_hash)
+                    return False
+            except Exception:
+                pass
+
+        is_held = bool(self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash))
+
+        tmdb_rename = self.settings_repo.get("tmdb_rename")
+        if not tmdb_rename.get("enabled", True) or not tmdb_rename.get("block_unidentified_start", True):
+            return False
+        if not self.tmdb_resolver or not self.pending_ident_repo:
+            return is_held
+
+        parsed = parse_torrent_title(t_name)
+        if parsed.media_type == "short_drama":
+            self._checked_hashes.add(t_hash)
+            if is_held:
+                self.pending_ident_repo.dismiss_by_hash(t_hash)
+            return False
+        if not parsed.all_title_candidates and not parsed.main_title:
+            return is_held
+
+        # For already-held torrents, run a fast local/cached re-resolve so fixed parser/mappings auto-heal
+        res = self.tmdb_resolver.resolve_parsed(parsed, allow_api=not is_held)
+        if res.get("confident") and res.get("tmdb_id"):
+            self._checked_hashes.add(t_hash)
+            if is_held:
+                self.pending_ident_repo.dismiss_by_hash(t_hash)
+            return False
+
+        if is_held:
+            return True
+
+        guess = parsed.title_cn or parsed.title_en or parsed.main_title or t_name
+        nk = norm_title(guess) or t_hash.lower()
+        self.pending_ident_repo.upsert_pending(
+            {
+                "norm_key": nk,
+                "torrent_hash": t_hash,
+                "qb_client": client_name,
+                "raw_title": t_name,
+                "title_guess": guess,
+                "title_en": parsed.title_en or "",
+                "year": parsed.year,
+                "category": res.get("category") or "tv",
+                "candidates": res.get("candidates") or [],
+                "reason": res.get("reason") or "TMDB 未高置信匹配",
+            }
+        )
+        return True
+
+    def run_cycle(self) -> dict[str, Any]:
+        with self._cycle_lock:
+            return self._run_cycle_locked()
+
+    def _run_cycle_locked(self) -> dict[str, Any]:
+        mode_cfg = self.settings_repo.get("mode")
+        dry_run = bool(mode_cfg.get("qb_manager_dry_run", True))
+        chase_targets = list_chase_targets(self.settings_repo)
+        dt_cfg = self.settings_repo.get("download_target")
+        min_free_gb = float(dt_cfg.get("min_free_disk_gb", 50) or 0) if isinstance(dt_cfg, dict) else 50.0
+        clients = self.qb_repo.list_clients(enabled_only=True)
+        now_dt = datetime.now(TZ_UTC8)
+        now_ts = time.time()
+        next_tracker_errors: dict[str, str] = {}
+        active_seeding_keys: set[str] = set()
+        all_clients_ok = True
+        disk_warn = ""
+
+        report: dict[str, Any] = {"dry_run": dry_run, "clients": {}, "actions": []}
+
+        for client_cfg in clients:
+            name = client_cfg["name"]
+            rules = {r["category"].lower(): r for r in self.qb_repo.list_rules(client_name=name, enabled_only=True)}
+
+            try:
+                torrents = self.qb_pool.list_torrents(client_cfg)
+                self.qb_repo.update_client_status(name, "ok", "")
+            except Exception as exc:
+                all_clients_ok = False
+                self.qb_repo.update_client_status(name, "error", str(exc))
+                report["clients"][name] = {"error": str(exc)}
+                continue
+
+            c_stats = {"torrents": len(torrents), "started": 0, "held": 0, "paused": 0, "moved": 0, "cleaned_dead": 0, "cleaned_rules": 0}
+            deleted_hashes: set[str] = set()
+            del_rules = [
+                dr
+                for dr in self.qb_repo.list_delete_rules(enabled_only=True)
+                if not dr.get("client_name") or dr.get("client_name") == name
+            ]
+            free_gb_cache: dict[str, float | None] = {}
+
+            def _root_free_gb(
+                sp: str,
+                *,
+                _cfg: dict[str, Any] = client_cfg,
+                _cache: dict[str, float | None] = free_gb_cache,
+            ) -> float | None:
+                rk = logical_mount_root(sp)
+                if rk not in _cache:
+                    fb, _ = measure_target_free_bytes(sp, qb_pool=self.qb_pool, qb_cfg=_cfg)
+                    _cache[rk] = round(fb / (1024**3), 2) if fb is not None else None
+                return _cache[rk]
+
+            for t in torrents:
+                t_state = str(getattr(t, "state", "") or "")
+                t_added = int(getattr(t, "added_on", 0) or 0)
+                t_key = f"{name}:{t.hash}"
+                active_seeding_keys.add(t_key)
+                if t_state not in _STOPPED_STATES and (t_added <= 0 or (now_ts - t_added) >= 120):
+                    try:
+                        trks = self.qb_pool.list_torrent_trackers(client_cfg, t.hash)
+                        dead_msg = detect_dead_tracker_message(trks)
+                    except Exception:
+                        dead_msg = None
+                    if dead_msg:
+                        next_tracker_errors[t_key] = dead_msg
+                        deleted_hashes.add(t.hash)
+                        if not dry_run:
+                            done_on_disk = float(getattr(t, "progress", 0.0) or 0.0) >= 1.0
+                            self.qb_pool.delete_torrent(client_cfg, t.hash, delete_files=True)
+                            self.qb_repo.delete_seeding_state(t_key)
+                            if self.downloads_repo:
+                                dl_rec = self.downloads_repo.find_by_hash(t.hash)
+                                if dl_rec:
+                                    self.downloads_repo.update(
+                                        int(dl_rec["id"]),
+                                        {
+                                            "status": "completed" if done_on_disk else "cleaned",
+                                            "cleanup_status": "cleaned",
+                                        },
+                                    )
+                            if self.pending_ident_repo:
+                                self.pending_ident_repo.dismiss_by_hash(t.hash)
+                            next_tracker_errors.pop(t_key, None)
+                        c_stats["cleaned_dead"] += 1
+                        report["actions"].append(
+                            {
+                                "client": name,
+                                "action": "delete_dead_tracker",
+                                "category": (getattr(t, "category", "") or "").strip().lower(),
+                                "name": t.name[:80],
+                                "reason": dead_msg,
+                                "dry_run": dry_run,
+                            }
+                        )
+
+            active_rule_match_keys: set[tuple[int, str, str]] = set()
+            for dr in del_rules:
+                dr_id = int(dr["id"])
+                needs_free = any(str(c.get("field") or "") == "free_space_gb" for c in (dr.get("conditions") or []))
+                eligible: list[tuple[Any, dict[str, Any]]] = []
+                for t in torrents:
+                    if t.hash in deleted_hashes:
+                        continue
+                    f_gb = _root_free_gb(str(getattr(t, "save_path", "") or "")) if needs_free else None
+                    ok, metrics = evaluate_delete_rule_on_torrent(t, dr, now_ts=now_ts, free_space_gb=f_gb)
+                    if not ok:
+                        continue
+                    mkey = (dr_id, name, t.hash)
+                    active_rule_match_keys.add(mkey)
+                    first_ts = self._delete_match_since.setdefault(mkey, now_ts)
+                    if (now_ts - first_ts) >= int(dr.get("duration_seconds") or 0):
+                        eligible.append((t, metrics))
+
+                ordered = sort_matched_torrents(eligible, str(dr.get("sort_by") or "added_asc"))
+                max_cnt = int(dr.get("max_delete_count") or 0)
+                if max_cnt > 0:
+                    ordered = ordered[:max_cnt]
+                for t, metrics in ordered:
+                    deleted_hashes.add(t.hash)
+                    t_key = f"{name}:{t.hash}"
+                    mkey = (dr_id, name, t.hash)
+                    if not dry_run:
+                        done_on_disk = float(getattr(t, "progress", 0.0) or 0.0) >= 1.0
+                        self.qb_pool.delete_torrent(client_cfg, t.hash, delete_files=bool(dr.get("delete_files", True)))
+                        self.qb_repo.delete_seeding_state(t_key)
+                        if self.downloads_repo:
+                            dl_rec = self.downloads_repo.find_by_hash(t.hash)
+                            if dl_rec:
+                                self.downloads_repo.update(
+                                    int(dl_rec["id"]),
+                                    {
+                                        "status": "completed" if done_on_disk else "cleaned",
+                                        "cleanup_status": "cleaned",
+                                    },
+                                )
+                        if self.pending_ident_repo:
+                            self.pending_ident_repo.dismiss_by_hash(t.hash)
+                        self._delete_match_since.pop(mkey, None)
+                    c_stats["cleaned_rules"] += 1
+                    report["actions"].append(
+                        {
+                            "client": name,
+                            "action": "delete_by_rule",
+                            "rule_name": dr["name"],
+                            "category": (getattr(t, "category", "") or "").strip().lower(),
+                            "name": t.name[:80],
+                            "reason": f"{dr['name']} ({metrics['summary']})",
+                            "dry_run": dry_run,
+                        }
+                    )
+
+            for stale_k in [k for k in self._delete_match_since if k[1] == name and k not in active_rule_match_keys]:
+                self._delete_match_since.pop(stale_k, None)
+
+            active_dl_bytes_by_root: dict[str, int] = {}
+            for tr_item in torrents:
+                if tr_item.hash in deleted_hashes:
+                    continue
+                tr_prog = float(getattr(tr_item, "progress", 0.0) or 0.0)
+                tr_st = str(getattr(tr_item, "state", "") or "")
+                if tr_prog < 1.0 and tr_st not in _STOPPED_STATES and tr_st not in ("error", "missingFiles"):
+                    tr_amt = int(getattr(tr_item, "amount_left", 0) or 0)
+                    if tr_amt > 0:
+                        rk = logical_mount_root(str(getattr(tr_item, "save_path", "") or ""))
+                        active_dl_bytes_by_root[rk] = active_dl_bytes_by_root.get(rk, 0) + tr_amt
+
+            for t in torrents:
+                if t.hash in deleted_hashes:
+                    continue
+                cat = (getattr(t, "category", "") or "").strip().lower()
+                t_state = str(getattr(t, "state", "") or "")
+                t_added = int(getattr(t, "added_on", 0) or 0)
+
+                rule = rules.get(cat) or {}
+                in_chase = is_torrent_in_chase_scope(chase_targets, name, t)
+                in_rename_scope = in_chase or (
+                    self.renamer_service is not None
+                    and self.renamer_service.is_torrent_in_rename_scope(chase_targets, name, t)
+                )
+                if not rule and not in_chase:
+                    continue
+
+                delay_h = float(rule.get("delay_start_hours") or 0)
+                should_check_start = (
+                    float(t.progress) < 1.0
+                    and t.state in ("stoppedDL", "pausedDL")
+                    and (in_chase or bool(rule))
+                )
+                if should_check_start:
+                    added_dt = datetime.fromtimestamp(t.added_on, TZ_UTC8) if int(getattr(t, "added_on", 0) or 0) > 0 else now_dt
+                    if now_dt >= added_dt + timedelta(hours=max(0.0, delay_h)):
+                        if in_chase and self._should_hold_for_tmdb(name, t, client_cfg=client_cfg):
+                            c_stats["held"] += 1
+                            report["actions"].append(
+                                {
+                                    "client": name,
+                                    "action": "hold_identify",
+                                    "category": cat,
+                                    "name": t.name[:80],
+                                    "dry_run": dry_run,
+                                }
+                            )
+                            continue
+                        if in_rename_scope and self.renamer_service is not None:
+                            ren_dry = dry_run or bool(mode_cfg.get("renamer_dry_run", True))
+                            try:
+                                pre_res = self.renamer_service.rename_torrent_pre_download(client_cfg, t, dry_run=ren_dry)
+                                if pre_res.get("matched", 0) > 0:
+                                    report["actions"].append(
+                                        {
+                                            "client": name,
+                                            "action": "pre_rename",
+                                            "category": cat,
+                                            "name": t.name[:80],
+                                            "count": int(pre_res["matched"]),
+                                            "dry_run": ren_dry,
+                                        }
+                                    )
+                            except Exception as exc:
+                                logger.warning("下载前自动重命名失败 (%s): %s", t.name[:80], exc)
+
+                        req_bytes = int(getattr(t, "amount_left", 0) or getattr(t, "size", 0) or 0)
+                        sp_str = str(getattr(t, "save_path", "") or "")
+                        sp_root = logical_mount_root(sp_str)
+                        pending_root_bytes = active_dl_bytes_by_root.get(sp_root, 0)
+                        disk_ok, free_gb = check_disk_space_ok(
+                            sp_str,
+                            req_bytes + pending_root_bytes,
+                            min_free_gb,
+                            qb_pool=self.qb_pool,
+                            qb_cfg=client_cfg,
+                        )
+                        if not disk_ok:
+                            disk_warn = f"剩余 {free_gb} GB，已暂停新下载"
+                            c_stats["held"] += 1
+                            report["actions"].append(
+                                {
+                                    "client": name,
+                                    "action": "hold_disk_low",
+                                    "category": cat,
+                                    "name": t.name[:80],
+                                    "free_gb": free_gb,
+                                    "dry_run": dry_run,
+                                }
+                            )
+                            continue
+
+                        if not dry_run:
+                            self.qb_pool.resume_torrent(client_cfg, t.hash)
+                        active_dl_bytes_by_root[sp_root] = active_dl_bytes_by_root.get(sp_root, 0) + max(0, req_bytes)
+                        c_stats["started"] += 1
+                        report["actions"].append(
+                            {"client": name, "action": "start", "category": cat, "name": t.name[:80], "dry_run": dry_run}
+                        )
+
+                if rule.get("seed_mode", "none") in ("fixed", "random"):
+                    self._handle_seeding_torrent(
+                        client_cfg=client_cfg,
+                        torrent=t,
+                        rule=rule,
+                        now_ts=now_ts,
+                        dry_run=dry_run,
+                        c_stats=c_stats,
+                        actions=report["actions"],
+                    )
+
+                move_h = float(rule.get("move_after_hours") or 0)
+                move_target = (rule.get("move_target_dir") or "").replace("\\", "/").rstrip("/")
+                if (
+                    move_h > 0
+                    and move_target
+                    and float(t.progress) >= 1.0
+                    and int(t.completion_on) > 0
+                    and t_state not in ("moving", "checkingUP", "checkingDL", "allocating")
+                ):
+                    hours_done = (now_ts - int(t.completion_on)) / 3600.0
+                    cur_path = (getattr(t, "save_path", "") or "").replace("\\", "/").rstrip("/")
+                    if hours_done >= move_h and cur_path.lower() != move_target.lower():
+                        cur_root = logical_mount_root(cur_path)
+                        tgt_root = logical_mount_root(move_target)
+                        if cur_root and tgt_root and cur_root != tgt_root:
+                            move_bytes = int(getattr(t, "total_size", 0) or getattr(t, "size", 0) or 0)
+                            move_ok, move_free_gb = check_disk_space_ok(
+                                move_target,
+                                move_bytes,
+                                min_free_gb,
+                                qb_pool=self.qb_pool,
+                                qb_cfg=client_cfg,
+                            )
+                            if not move_ok:
+                                report["actions"].append(
+                                    {
+                                        "client": name,
+                                        "action": "hold_move_disk_low",
+                                        "category": cat,
+                                        "name": t.name[:80],
+                                        "free_gb": move_free_gb,
+                                        "dry_run": dry_run,
+                                    }
+                                )
+                                continue
+                        if not dry_run:
+                            self.qb_pool.set_location(client_cfg, t.hash, move_target)
+                        c_stats["moved"] += 1
+                        report["actions"].append(
+                            {
+                                "client": name,
+                                "action": "move",
+                                "category": cat,
+                                "name": t.name[:80],
+                                "target": move_target,
+                                "dry_run": dry_run,
+                            }
+                        )
+
+            if not dry_run and hasattr(self.qb_pool, "list_tags") and hasattr(self.qb_pool, "delete_tags"):
+                used_tags: set[str] = set()
+                for tr_item in torrents:
+                    for tg in str(getattr(tr_item, "tags", "") or "").split(","):
+                        if tg.strip():
+                            used_tags.add(tg.strip())
+                try:
+                    all_tags = self.qb_pool.list_tags(client_cfg)
+                except Exception:
+                    all_tags = []
+                stale_mh_tags = [tg for tg in all_tags if tg.startswith("mh-add-") and tg not in used_tags]
+                if stale_mh_tags:
+                    self.qb_pool.delete_tags(client_cfg, stale_mh_tags)
+                    c_stats["cleaned_tags"] = len(stale_mh_tags)
+
+            report["clients"][name] = c_stats
+        if all_clients_ok and not dry_run:
+            self.qb_repo.prune_orphan_seeding_states(active_seeding_keys)
+        self.last_tracker_errors = next_tracker_errors
+        self.last_disk_warning = disk_warn
+        return report
+
+    def preview_delete_rule(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate a draft or saved delete rule across live torrents without deleting anything."""
+        rule = validate_delete_rule_payload(payload, require_name=False)
+        clients = self.qb_repo.list_clients(enabled_only=True)
+        target_client = rule["client_name"]
+        if target_client:
+            clients = [c for c in clients if c["name"] == target_client]
+            if not clients:
+                raise ValueError(f"未找到启用中的客户端: {target_client}")
+
+        now_ts = time.time()
+        needs_free = any(str(c.get("field") or "") == "free_space_gb" for c in rule["conditions"])
+        total_scanned = 0
+        matched: list[tuple[str, Any, dict[str, Any]]] = []
+
+        for cfg in clients:
+            cname = cfg["name"]
+            try:
+                torrents = self.qb_pool.list_torrents(cfg)
+            except Exception as exc:
+                if target_client:
+                    raise ValueError(f"客户端 {cname} 读取失败: {exc}") from exc
+                continue
+            free_cache: dict[str, float | None] = {}
+            for t in torrents:
+                total_scanned += 1
+                f_gb: float | None = None
+                if needs_free:
+                    sp = str(getattr(t, "save_path", "") or "")
+                    rk = logical_mount_root(sp)
+                    if rk not in free_cache:
+                        fb, _ = measure_target_free_bytes(sp, qb_pool=self.qb_pool, qb_cfg=cfg)
+                        free_cache[rk] = round(fb / (1024**3), 2) if fb is not None else None
+                    f_gb = free_cache[rk]
+                ok, metrics = evaluate_delete_rule_on_torrent(t, rule, now_ts=now_ts, free_space_gb=f_gb)
+                if ok:
+                    matched.append((cname, t, metrics))
+
+        ordered = sort_matched_torrents([(t, {**m, "_cname": cn}) for cn, t, m in matched], rule["sort_by"])
+        items = [
+            {
+                "client_name": metrics["_cname"],
+                "hash": t.hash,
+                "name": str(getattr(t, "name", "") or ""),
+                "category": str(getattr(t, "category", "") or ""),
+                "size_gb": metrics["size_gb"],
+                "progress_pct": metrics["progress"],
+                "added_hours": metrics["added_hours"],
+                "dlspeed_kb": metrics["dlspeed_kb"],
+                "state": metrics["state"],
+                "summary": metrics["summary"],
+            }
+            for t, metrics in ordered[:60]
+        ]
+        return {"total_scanned": total_scanned, "matched_count": len(matched), "items": items}
+
+    def _handle_seeding_torrent(
+        self,
+        *,
+        client_cfg: dict[str, Any],
+        torrent: Any,
+        rule: dict[str, Any],
+        now_ts: float,
+        dry_run: bool,
+        c_stats: dict[str, int],
+        actions: list[dict[str, Any]],
+    ) -> None:
+        client_name = client_cfg["name"]
+        h = torrent.hash
+        state_key = f"{client_name}:{h}"
+        existing = self.qb_repo.get_seeding_state(state_key)
+
+        if float(torrent.progress) < 1.0:
+            if existing and not dry_run:
+                self.qb_repo.delete_seeding_state(state_key)
+            return
+
+        if torrent.state not in SEEDING_STATES:
+            if existing and existing.get("last_active_ts") is not None and not dry_run:
+                self.qb_repo.upsert_seeding_state(
+                    state_key, client_name, h, float(existing["elapsed_minutes"]), existing["target_minutes"], None
+                )
+            return
+
+        seed_mode = rule["seed_mode"]
+        if seed_mode == "fixed":
+            target_min = int(rule.get("seed_fixed_minutes") or 0)
+        elif existing and existing.get("target_minutes") is not None:
+            target_min = int(existing["target_minutes"])
+        else:
+            rmin = int(rule.get("seed_random_min") or 1)
+            rmax = int(rule.get("seed_random_max") or 30)
+            target_min = random.randint(min(rmin, rmax), max(rmin, rmax))
+
+        elapsed = float(existing["elapsed_minutes"]) if existing else 0.0
+        last_ts = existing.get("last_active_ts") if existing else None
+        if last_ts is not None:
+            elapsed += max(0.0, (now_ts - float(last_ts)) / 60.0)
+
+        if elapsed >= target_min:
+            if not dry_run:
+                self.qb_pool.pause_torrent(client_cfg, h)
+                self.qb_repo.delete_seeding_state(state_key)
+            c_stats["paused"] += 1
+            actions.append(
+                {
+                    "client": client_name,
+                    "action": "pause_seed",
+                    "category": rule["category"],
+                    "name": torrent.name[:80],
+                    "elapsed_min": round(elapsed, 1),
+                    "target_min": target_min,
+                    "dry_run": dry_run,
+                }
+            )
+        elif not dry_run:
+            self.qb_repo.upsert_seeding_state(
+                state_key, client_name, h, elapsed, target_min if seed_mode == "random" else None, now_ts
+            )
