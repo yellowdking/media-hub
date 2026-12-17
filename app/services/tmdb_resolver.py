@@ -718,7 +718,9 @@ class TmdbResolver:
         if category and saved["category"] != category:
             saved = self.catalog_repo.upsert({**saved, "category": category})
 
-        base_keys = [k for k in [*norm_keys, norm_title(saved["title"]), norm_title(saved["original_title"])] if k]
+        raw_base = [k for k in [*norm_keys, norm_title(saved["title"]), norm_title(saved["original_title"])] if k]
+        clean_base = [k for k in raw_base if is_valid_title_alias(k)]
+        base_keys = clean_base or raw_base
         year_keys = [f"{k}:{int(year)}" for k in base_keys if ":" not in k] if year else []
         all_keys = list(dict.fromkeys([*year_keys, *base_keys]))
         for nk in all_keys:

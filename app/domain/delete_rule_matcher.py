@@ -157,6 +157,7 @@ def evaluate_delete_rule_on_torrent(
     *,
     now_ts: float,
     free_space_gb: float | None = None,
+    category_delay_hours: float = 0.0,
 ) -> tuple[bool, dict[str, Any]]:
     """Evaluate a delete rule against one qBittorrent torrent object."""
     t_state = str(getattr(torrent, "state", "") or "")
@@ -175,7 +176,14 @@ def evaluate_delete_rule_on_torrent(
     progress = float(getattr(torrent, "progress", 0.0) or 0.0)
     progress_pct = round(progress * 100.0, 2)
     added_on = int(getattr(torrent, "added_on", 0) or 0)
-    added_hours = round(max(0.0, (now_ts - added_on) / 3600.0), 2) if added_on > 0 else 0.0
+    raw_added_hours = round(max(0.0, (now_ts - added_on) / 3600.0), 2) if added_on > 0 else 0.0
+    delay_h = max(0.0, float(category_delay_hours or 0.0))
+    if progress < 1.0 and delay_h > 0:
+        if t_state in ("pausedDL", "stoppedDL") and progress <= 0.001 and raw_added_hours < delay_h:
+            return False, {}
+        added_hours = round(max(0.0, raw_added_hours - delay_h), 2)
+    else:
+        added_hours = raw_added_hours
     time_active = int(getattr(torrent, "time_active", 0) or 0)
     active_hours = round(max(0.0, time_active / 3600.0), 2)
     comp_on = int(getattr(torrent, "completion_on", 0) or 0)

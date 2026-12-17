@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.clients.qbittorrent import QbClientPool
-from app.db.repositories import DownloadsRepo, PendingIdentRepo, QbRepo, SettingsRepo
+from app.db.repositories import DownloadsRepo, PendingIdentRepo, QbRepo, RssRulesRepo, SettingsRepo
 from app.domain.delete_rule_matcher import (
     evaluate_delete_rule_on_torrent,
     sort_matched_torrents,
@@ -75,6 +75,7 @@ class QbManagerService:
         tmdb_resolver: TmdbResolver | None = None,
         downloads_repo: DownloadsRepo | None = None,
         renamer_service: Any = None,
+        rss_rules_repo: RssRulesRepo | None = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.qb_repo = qb_repo
@@ -83,6 +84,7 @@ class QbManagerService:
         self.tmdb_resolver = tmdb_resolver
         self.downloads_repo = downloads_repo
         self.renamer_service = renamer_service
+        self.rss_rules_repo = rss_rules_repo
         self._checked_hashes: set[str] = set()
         self._delete_match_since: dict[tuple[int, str, str], float] = {}
         self._cycle_lock = threading.Lock()
@@ -116,6 +118,17 @@ class QbManagerService:
                 if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
                     self.pending_ident_repo.dismiss_by_hash(t_hash)
                 return False
+
+        # Pure RSS-rule downloads are outside TMDB chase identification scope
+        if (
+            self.rss_rules_repo is not None
+            and self.rss_rules_repo.has_client_hash(client_name, t_hash)
+            and (self.downloads_repo is None or self.downloads_repo.find_by_hash(t_hash) is None)
+        ):
+            self._checked_hashes.add(t_hash)
+            if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
+                self.pending_ident_repo.dismiss_by_hash(t_hash)
+            return False
 
         # Check inner torrent files for existing -[tmdb=ID] pre-rename marker
         if client_cfg and getattr(self.qb_pool, "list_torrent_files", None):
@@ -280,8 +293,16 @@ class QbManagerService:
                 for t in torrents:
                     if t.hash in deleted_hashes:
                         continue
+                    t_cat = (getattr(t, "category", "") or "").strip().lower()
+                    t_delay_h = float((rules.get(t_cat) or {}).get("delay_start_hours") or 0.0)
                     f_gb = _root_free_gb(str(getattr(t, "save_path", "") or "")) if needs_free else None
-                    ok, metrics = evaluate_delete_rule_on_torrent(t, dr, now_ts=now_ts, free_space_gb=f_gb)
+                    ok, metrics = evaluate_delete_rule_on_torrent(
+                        t,
+                        dr,
+                        now_ts=now_ts,
+                        free_space_gb=f_gb,
+                        category_delay_hours=t_delay_h,
+                    )
                     if not ok:
                         continue
                     mkey = (dr_id, name, t.hash)
@@ -492,12 +513,35 @@ class QbManagerService:
                             }
                         )
 
+            if not dry_run and self.downloads_repo is not None and hasattr(self.downloads_repo, "mark_completed_by_hashes"):
+                done_hashes = [
+                    str(tr_item.hash).lower()
+                    for tr_item in torrents
+                    if tr_item.hash not in deleted_hashes
+                    and float(getattr(tr_item, "progress", 0.0) or 0.0) >= 1.0
+                    and getattr(tr_item, "hash", "")
+                ]
+                if done_hashes:
+                    self.downloads_repo.mark_completed_by_hashes(done_hashes)
+
             if not dry_run and hasattr(self.qb_pool, "list_tags") and hasattr(self.qb_pool, "delete_tags"):
                 used_tags: set[str] = set()
                 for tr_item in torrents:
-                    for tg in str(getattr(tr_item, "tags", "") or "").split(","):
-                        if tg.strip():
-                            used_tags.add(tg.strip())
+                    if tr_item.hash in deleted_hashes:
+                        continue
+                    item_tags = [tg.strip() for tg in str(getattr(tr_item, "tags", "") or "").split(",") if tg.strip()]
+                    mh_tags = [tg for tg in item_tags if tg.startswith("mh-add-")]
+                    tr_added = int(getattr(tr_item, "added_on", 0) or 0)
+                    stripped: set[str] = set()
+                    if mh_tags and tr_added > 0 and (now_ts - tr_added) >= 60 and hasattr(self.qb_pool, "remove_tags"):
+                        try:
+                            self.qb_pool.remove_tags(client_cfg, tr_item.hash, mh_tags)
+                            stripped = set(mh_tags)
+                        except Exception:
+                            stripped = set()
+                    for tg in item_tags:
+                        if tg not in stripped:
+                            used_tags.add(tg)
                 try:
                     all_tags = self.qb_pool.list_tags(client_cfg)
                 except Exception:
@@ -531,6 +575,7 @@ class QbManagerService:
 
         for cfg in clients:
             cname = cfg["name"]
+            rules = {r["category"].lower(): r for r in self.qb_repo.list_rules(client_name=cname, enabled_only=True)}
             try:
                 torrents = self.qb_pool.list_torrents(cfg)
             except Exception as exc:
@@ -548,7 +593,15 @@ class QbManagerService:
                         fb, _ = measure_target_free_bytes(sp, qb_pool=self.qb_pool, qb_cfg=cfg)
                         free_cache[rk] = round(fb / (1024**3), 2) if fb is not None else None
                     f_gb = free_cache[rk]
-                ok, metrics = evaluate_delete_rule_on_torrent(t, rule, now_ts=now_ts, free_space_gb=f_gb)
+                t_cat = (getattr(t, "category", "") or "").strip().lower()
+                t_delay_h = float((rules.get(t_cat) or {}).get("delay_start_hours") or 0.0)
+                ok, metrics = evaluate_delete_rule_on_torrent(
+                    t,
+                    rule,
+                    now_ts=now_ts,
+                    free_space_gb=f_gb,
+                    category_delay_hours=t_delay_h,
+                )
                 if ok:
                     matched.append((cname, t, metrics))
 

@@ -686,6 +686,7 @@ def _is_meaningful_upgrade(
     cur_score: int,
     cur_gb: float,
     allow_same_tier_wash: bool = True,
+    allow_score_only_wash: bool = True,
     cand_is_hfr: bool = False,
     cur_is_hfr: bool = False,
     cand_source: str = "",
@@ -697,6 +698,8 @@ def _is_meaningful_upgrade(
         return False
     if cand_match_level > cur_match_level:
         return True
+    if cand_match_level == 1 and cur_match_level == 1 and cur_tier >= 2 and cand_tier <= 3:
+        return False
     if cand_tier > cur_tier:
         return True
     if cand_tier == cur_tier:
@@ -705,7 +708,7 @@ def _is_meaningful_upgrade(
         if cand_is_hfr and not cur_is_hfr:
             return True
         if allow_same_tier_wash:
-            if cand_score >= cur_score + 150:
+            if allow_score_only_wash and cand_score >= cur_score + 150:
                 return True
             if cur_gb > 0 and (
                 (cand_gb >= cur_gb * 1.25 and (cand_gb - cur_gb) >= 0.5)
@@ -740,6 +743,11 @@ def evaluate_episode_action(
             return False
         return True
 
+    def _allow_score_only(cur_ml: int) -> bool:
+        if sub_status in ("active", "completed") and cur_ml >= 2 and cand_source not in ("BluRay", "REMUX"):
+            return False
+        return True
+
     if qb_entry is not None:
         qt = int(qb_entry.get("tier") or 0)
         qs = int(qb_entry.get("score") or 0)
@@ -756,6 +764,7 @@ def evaluate_episode_action(
             cur_score=qs,
             cur_gb=qgb,
             allow_same_tier_wash=_allow_same_tier(q_ml),
+            allow_score_only_wash=_allow_score_only(q_ml),
             cand_is_hfr=cand_is_hfr,
             cur_is_hfr=bool(qb_entry.get("is_hfr")),
             cand_source=cand_source,
@@ -782,6 +791,7 @@ def evaluate_episode_action(
             cur_score=ds,
             cur_gb=dgb,
             allow_same_tier_wash=_allow_same_tier(d_ml),
+            allow_score_only_wash=_allow_score_only(d_ml),
             cand_is_hfr=cand_is_hfr,
             cur_is_hfr=bool(dl_rec.get("is_hfr")),
             cand_source=cand_source,

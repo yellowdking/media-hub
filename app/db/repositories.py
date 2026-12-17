@@ -342,9 +342,10 @@ class RssRulesRepo:
         save_path: str = "",
         status: str,
         error_msg: str = "",
+        retry_delta: int | None = None,
     ) -> None:
         now = utc_now_iso()
-        inc_retry = 1 if status == "failed" else 0
+        inc_retry = int(retry_delta) if retry_delta is not None else (1 if status == "failed" else 0)
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -419,6 +420,17 @@ class RssRulesRepo:
                 (cn, th),
             ).fetchone()
             return row is not None
+
+    def list_pushed_hashes(self, qb_client: str | None = None) -> set[str]:
+        clauses = ["torrent_hash != ''", "status IN ('pushed', 'skipped_dup')"]
+        params: list[Any] = []
+        if qb_client:
+            clauses.append("qb_client = ?")
+            params.append(qb_client.strip())
+        where = " WHERE " + " AND ".join(clauses)
+        with self.db.transaction() as conn:
+            rows = conn.execute(f"SELECT DISTINCT LOWER(torrent_hash) AS th FROM rss_rule_history {where}", params).fetchall()
+        return {str(r["th"]) for r in rows if r["th"]}
 
     def find_history_by_hash(self, torrent_hash: str) -> dict[str, Any] | None:
         h = (torrent_hash or "").strip().lower()
@@ -1308,6 +1320,24 @@ class DownloadsRepo:
         sets = ", ".join(f"{k} = ?" for k in filtered)
         with self.db.transaction() as conn:
             conn.execute(f"UPDATE download_records SET {sets} WHERE id = ?", [*filtered.values(), download_id])
+
+    def mark_completed_by_hashes(self, torrent_hashes: list[str]) -> int:
+        keys = list(dict.fromkeys(str(h or "").strip().lower() for h in torrent_hashes if str(h or "").strip()))
+        if not keys:
+            return 0
+        now = utc_now_iso()
+        updated = 0
+        with self.db.transaction() as conn:
+            for idx in range(0, len(keys), 400):
+                chunk = keys[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"UPDATE download_records SET status = 'completed', updated_at = ? "
+                    f"WHERE status = 'pushed' AND LOWER(torrent_hash) IN ({ph})",
+                    (now, *chunk),
+                )
+                updated += max(cur.rowcount, 0)
+        return updated
 
     def list_by_tmdb(self, tmdb_id: int, tmdb_kind: str = "tv") -> list[dict[str, Any]]:
         with self.db.transaction() as conn:

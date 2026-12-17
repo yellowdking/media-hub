@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import re
 import threading
 import time
@@ -15,6 +16,26 @@ from app.domain.target_scope import logical_mount_root
 
 _MAGNET_BTIH_RE = re.compile(r"xt=urn:btih:([A-Za-z0-9]{32,40})", re.IGNORECASE)
 _MAGNET_BTMH_RE = re.compile(r"xt=urn:btmh:1220([A-Fa-f0-9]{64})", re.IGNORECASE)
+_JWT_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_DEAD_LINK_MARKERS = (
+    "invalid downhash",
+    "decrpyt fail",
+    "decrypt fail",
+    "invalid passkey",
+    "expired",
+    "not exist",
+    "not found",
+    "no torrent",
+    "种子不存在",
+    "已删除",
+    "<html",
+    "<!doctype",
+)
+_PERMANENT_HTTP_CODES = {401, 403, 404, 410}
+
+
+class PermanentTorrentError(RuntimeError):
+    """Raised when a torrent download link is permanently expired, invalid, or removed."""
 
 
 def _scan_bencode(buf: bytes, pos: int) -> int:
@@ -94,31 +115,56 @@ _TORRENT_BYTES_CACHE: dict[str, tuple[float, bytes]] = {}
 _TORRENT_BYTES_TTL_SEC = 1800.0
 
 
-def download_torrent_bytes(url: str, *, proxy: str = "", timeout: float = 20.0) -> bytes | None:
+def _check_expired_url_jwt(url: str, skew_seconds: int = 60) -> None:
+    """Reject expired JWT download tokens locally before touching upstream tracker endpoints."""
+    now_ts = time.time()
+    for m in _JWT_TOKEN_RE.finditer(url or ""):
+        parts = m.group(0).split(".")
+        if len(parts) != 3:
+            continue
+        seg = parts[1]
+        try:
+            padded = seg + "=" * (-len(seg) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except Exception:
+            continue
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        if isinstance(exp, (int, float)) and exp > 0 and float(exp) < (now_ts - skew_seconds):
+            raise PermanentTorrentError("种子下载链接签名已过期")
+
+
+def download_torrent_bytes(url: str, *, proxy: str = "", timeout: float = 20.0) -> bytes:
     """Download .torrent file bytes locally so InfoHash is known before pushing to qBittorrent."""
     if not url:
-        return None
+        raise PermanentTorrentError("种子下载链接为空")
+    _check_expired_url_jwt(url)
     cache_key = f"{proxy}|{url}"
     now = time.monotonic()
     with _TORRENT_CACHE_LOCK:
         hit = _TORRENT_BYTES_CACHE.get(cache_key)
         if hit and (now - hit[0]) < _TORRENT_BYTES_TTL_SEC:
             return hit[1]
-    try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, proxy=proxy or None, trust_env=False) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            data = resp.content
-        if data.startswith(b"d") and extract_torrent_info_hashes(data):
-            with _TORRENT_CACHE_LOCK:
-                if len(_TORRENT_BYTES_CACHE) >= 64:
-                    oldest_k = min(_TORRENT_BYTES_CACHE.items(), key=lambda x: x[1][0])[0]
-                    _TORRENT_BYTES_CACHE.pop(oldest_k, None)
-                _TORRENT_BYTES_CACHE[cache_key] = (now, data)
-            return data
-    except Exception:
-        return None
-    return None
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; media-hub/1.0)"}
+    with httpx.Client(timeout=timeout, follow_redirects=True, proxy=proxy or None, trust_env=False) as client:
+        resp = client.get(url, headers=headers)
+        if resp.status_code in _PERMANENT_HTTP_CODES:
+            raise PermanentTorrentError(f"种子下载链接不可用 (HTTP {resp.status_code})")
+        resp.raise_for_status()
+        data = resp.content
+
+    if len(data) >= 20 and data.startswith(b"d") and extract_torrent_info_hashes(data):
+        with _TORRENT_CACHE_LOCK:
+            if len(_TORRENT_BYTES_CACHE) >= 64:
+                oldest_k = min(_TORRENT_BYTES_CACHE.items(), key=lambda x: x[1][0])[0]
+                _TORRENT_BYTES_CACHE.pop(oldest_k, None)
+            _TORRENT_BYTES_CACHE[cache_key] = (now, data)
+        return data
+
+    head = data[:512].decode("utf-8", errors="ignore").lower()
+    if any(marker in head for marker in _DEAD_LINK_MARKERS):
+        raise PermanentTorrentError("种子下载链接已失效或过期")
+    raise RuntimeError("下载响应非有效种子文件")
 
 
 class QbClientPool:
@@ -252,8 +298,10 @@ class QbClientPool:
                 try:
                     return _submit({"torrent_files": torrent_bytes, **kwargs})
                 except Exception:
-                    if not urls:
+                    if not urls or (fetch_url and urls.lower().startswith(("http://", "https://"))):
                         raise
+            elif fetch_url and urls.lower().startswith(("http://", "https://")):
+                raise RuntimeError("下载响应缺少有效种子元数据")
             return _submit({"urls": urls, **kwargs})
 
         add_res = self._call(cfg, _op)

@@ -9,8 +9,10 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlparse
 
-from app.clients.qbittorrent import QbClientPool
+from app.clients.qbittorrent import PermanentTorrentError, QbClientPool
+from app.clients.rss import redact_rss_secrets
 from app.db.repositories import (
     DownloadsRepo,
     EmbyRepo,
@@ -47,6 +49,50 @@ from app.services.tmdb_resolver import TmdbResolver
 
 logger = logging.getLogger(__name__)
 _PAUSED_DL_STATES = {"stoppedDL", "pausedDL"}
+_FAILED_RETRY_COOLDOWN_SEC = 900.0
+_MAX_FAILED_RETRIES = 3
+_TMDB_SEASON_TTL_SEC = 43200.0
+
+
+def _site_key(url: str) -> str:
+    try:
+        host = (urlparse(url or "").netloc or "").split(":")[0].lower()
+    except Exception:
+        return ""
+    for prefix in ("rss.", "www."):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+    return host
+
+
+def _is_catalog_fresh(cat_row: dict[str, Any] | None, ttl_seconds: float = _TMDB_SEASON_TTL_SEC) -> bool:
+    fetched_s = str((cat_row or {}).get("fetched_at") or "").strip()
+    if not fetched_s:
+        return False
+    try:
+        dt = datetime.fromisoformat(fetched_s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc).timestamp() - dt.timestamp()) < ttl_seconds
+    except Exception:
+        return False
+
+
+def _can_supersede_record(old_rec: dict[str, Any] | None, new_season: int, new_eps: list[int]) -> bool:
+    """Return True only when the replacement covers all episodes of the old download record."""
+    if not old_rec or not old_rec.get("id"):
+        return False
+    if int(old_rec.get("season") or 1) != int(new_season):
+        return False
+    clean_new = [int(x) for x in (new_eps or [])]
+    if not clean_new:
+        return False
+    if clean_new == [-1]:
+        return True
+    old_eps = [int(x) for x in (old_rec.get("episodes") or [])]
+    if not old_eps or old_eps == [-1]:
+        return False
+    return set(old_eps).issubset(set(clean_new))
 
 
 class AutoDownloadPlanner:
@@ -92,6 +138,8 @@ class AutoDownloadPlanner:
         self._qb_inv_map: dict[tuple[int, str, int, int], dict[str, Any]] = {}
         self._qb_part_inv: dict[tuple[int, str, int, int, str], dict[str, Any]] = {}
         self._qb_show_status: dict[tuple[int, str], dict[str, Any]] = {}
+        self._failed_guids: dict[str, tuple[int, float]] = {}
+        self.same_site_push_delay: float = 1.5
 
     def _global_proxy(self) -> str:
         return (self.settings_repo.get("proxy").get("url") or "").strip()
@@ -173,10 +221,13 @@ class AutoDownloadPlanner:
                 continue
 
             now_ts = time.time()
+            rule_hashes = self.rss_rules_repo.list_pushed_hashes(cname) if self.rss_rules_repo is not None else set()
             for t in torrents:
                 if not is_torrent_in_chase_scope(chase_targets, cname, t):
                     continue
                 t_hash = str(getattr(t, "hash", "") or "")
+                if t_hash and t_hash.lower() in rule_hashes and self.downloads_repo.find_by_hash(t_hash) is None:
+                    continue
                 t_name = str(getattr(t, "name", "") or "")
                 t_size = int(getattr(t, "total_size", 0) or getattr(t, "size", 0) or 0)
                 t_prog = float(getattr(t, "progress", 0.0) or 0.0)
@@ -473,6 +524,7 @@ class AutoDownloadPlanner:
                 if (x.get("qb_client") or "").strip() == cname
                 and str(x.get("category") or "").strip().lower() == tgt_cat
             )
+            rule_hashes = self.rss_rules_repo.list_pushed_hashes(cname) if self.rss_rules_repo is not None else set()
             for t in torrents:
                 st = str(getattr(t, "state", "") or "")
                 prog = float(getattr(t, "progress", 0.0) or 0.0)
@@ -488,7 +540,13 @@ class AutoDownloadPlanner:
                 t_root = logical_mount_root(t_path)
                 if not tgt_root or not t_root or t_root == tgt_root:
                     pending_bytes += amt_int
-                if is_torrent_in_chase_scope(chase_targets, cname, t):
+                t_hash_low = str(getattr(t, "hash", "") or "").strip().lower()
+                is_pure_rule = bool(
+                    t_hash_low
+                    and t_hash_low in rule_hashes
+                    and self.downloads_repo.find_by_hash(t_hash_low) is None
+                )
+                if not is_pure_rule and is_torrent_in_chase_scope(chase_targets, cname, t):
                     unfinished_client += 1
                     path_match = bool(tgt_path and t_path and (t_path == tgt_path or t_path.startswith(tgt_path + "/")))
                     cat_match = (not tgt_cat) or (t_cat == tgt_cat)
@@ -535,6 +593,7 @@ class AutoDownloadPlanner:
         wanted_eps: list[int] | None = None,
         offset_rules: list[dict[str, Any]] | None = None,
         client_metrics: dict[str, dict[str, Any]] | None = None,
+        site_last_push: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         chase_targets = list_chase_targets(self.settings_repo)
         req_bytes = int(row.get("enclosure_bytes") or parsed.size_bytes or 0)
@@ -587,9 +646,18 @@ class AutoDownloadPlanner:
                 )
             feed = self.feeds_repo.get(int(row["feed_id"])) if row.get("feed_id") else None
             dl_proxy = self._global_proxy() if (feed and feed.get("use_proxy")) else ""
+            dl_url = str(row["download_url"])
+            dom = _site_key((feed or {}).get("url") or dl_url) if dl_url.lower().startswith(("http://", "https://")) else ""
+            if dom and site_last_push is not None and self.same_site_push_delay > 0:
+                last_p = site_last_push.get(dom, 0.0)
+                wait_s = self.same_site_push_delay - (time.monotonic() - last_p)
+                if wait_s > 0:
+                    time.sleep(min(wait_s, 2.0))
+            if dom and site_last_push is not None:
+                site_last_push[dom] = time.monotonic()
             torrent_hash = self.qb_pool.add_torrent(
                 qb_cfg,
-                urls=row["download_url"],
+                urls=dl_url,
                 proxy=dl_proxy,
                 category=category,
                 save_path=save_path,
@@ -672,7 +740,7 @@ class AutoDownloadPlanner:
                 "quality_tier": spec.tier,
                 "quality_score": spec.score,
                 "is_upgrade": is_upgrade,
-                "supersedes_id": old_rec["id"] if (is_upgrade and old_rec) else None,
+                "supersedes_id": old_rec["id"] if (is_upgrade and _can_supersede_record(old_rec, season, episodes)) else None,
                 "status": "dry_run" if dry_run else "pushed",
                 "cleanup_status": "none",
             }
@@ -697,9 +765,13 @@ class AutoDownloadPlanner:
                 eff_metrics[qb_name]["effective_free_bytes"] = max(
                     0, int(eff_metrics[qb_name]["effective_free_bytes"]) - req_bytes
                 )
-        if not dry_run and is_upgrade:
+        safe_superseded = [
+            o for o in [*([old_rec] if old_rec else []), *(extra_superseded or [])]
+            if _can_supersede_record(o, season, episodes)
+        ]
+        if not dry_run and is_upgrade and safe_superseded:
             self._delete_old_if_paused_zero(
-                old_records=[*( [old_rec] if old_rec else [] ), *(extra_superseded or [])],
+                old_records=safe_superseded,
                 qb_torrents_cache={},
             )
 
@@ -814,6 +886,7 @@ class AutoDownloadPlanner:
             subs = {(int(s["tmdb_id"]), s["tmdb_kind"]): s for s in self.subs_repo.list()}
             cycle_targets = list_chase_targets(self.settings_repo)
             cycle_metrics = self._collect_client_metrics(cycle_targets) if cycle_targets else {}
+            site_last_push: dict[str, float] = {}
 
             pushed = 0
             upgraded = 0
@@ -846,6 +919,7 @@ class AutoDownloadPlanner:
                     show_cat: str = str(sub.get("category") or grp.get("category") or ""),
                 ) -> bool:
                     nonlocal pushed, upgraded
+                    gk = str(cand_row.get("guid_key") or "")
                     try:
                         self.push_release(
                             row=cand_row,
@@ -865,14 +939,29 @@ class AutoDownloadPlanner:
                             wanted_eps=wanted_eps,
                             offset_rules=offset_rules,
                             client_metrics=cycle_metrics,
+                            site_last_push=site_last_push,
                         )
+                        if gk:
+                            self._failed_guids.pop(gk, None)
                         if is_upgrade:
                             upgraded += 1
                         else:
                             pushed += 1
                         return True
+                    except PermanentTorrentError as exc:
+                        err_msg = redact_rss_secrets(str(exc))
+                        if gk:
+                            self.rss_items_repo.delete_by_guid_keys([gk])
+                            self._failed_guids.pop(gk, None)
+                        logger.warning("永久失效种子链接已清理 (%s): %s", cand_row.get("raw_title", "")[:60], err_msg)
+                        errors.append(f"{show_title}: {err_msg}")
+                        return False
                     except Exception as exc:
-                        errors.append(f"{show_title}: {exc}")
+                        err_msg = redact_rss_secrets(str(exc))
+                        if gk:
+                            prev_cnt = self._failed_guids.get(gk, (0, 0.0))[0]
+                            self._failed_guids[gk] = (prev_cnt + 1, time.monotonic())
+                        errors.append(f"{show_title}: {err_msg}")
                         return False
 
                 emby_eps = emby_by_tmdb.get(tid, {})
@@ -904,6 +993,8 @@ class AutoDownloadPlanner:
                     n_seasons = int(cat_row.get("number_of_seasons") or 0)
                     if n_seasons < 1 or mapped_s_chk <= n_seasons:
                         return False
+                    if _is_catalog_fresh(cat_row):
+                        return True
                     if not tmdb_refreshed_seasons:
                         tmdb_refreshed_seasons = True
                         tmdb_cli = self.tmdb_resolver.get_tmdb_client()
@@ -920,9 +1011,15 @@ class AutoDownloadPlanner:
                     n_seasons2 = int((cat_row or {}).get("number_of_seasons") or 0)
                     return n_seasons2 >= 1 and mapped_s_chk > n_seasons2
 
+                now_mono = time.monotonic()
                 ep_buckets: dict[tuple[int, int, str], list[tuple[int, dict[str, Any], ParsedTorrent, SpecProfile]]] = {}
                 pack_buckets: dict[int, list[tuple[int, dict[str, Any], ParsedTorrent, SpecProfile, list[int], bool, float]]] = {}
                 for row, parsed, sp in grp["items"]:
+                    row_gk = str(row.get("guid_key") or "")
+                    if row_gk and row_gk in self._failed_guids:
+                        fail_cnt, fail_ts = self._failed_guids[row_gk]
+                        if fail_cnt >= _MAX_FAILED_RETRIES or (now_mono - fail_ts) < _FAILED_RETRY_COOLDOWN_SEC:
+                            continue
                     ml = match_candidate_to_subscription(sp, sub)
                     if ml == 0:
                         continue
@@ -1349,9 +1446,17 @@ class AutoDownloadPlanner:
 
             all_with_tmdb = self.downloads_repo.list_with_tmdb(limit=500)
             for old_dl in waiting:
-                repls = self.downloads_repo.find_replacements(int(old_dl["id"]))
+                raw_repls = self.downloads_repo.find_replacements(int(old_dl["id"]))
+                repls = [
+                    r
+                    for r in raw_repls
+                    if _can_supersede_record(old_dl, int(r.get("season") or 1), r.get("episodes") or [])
+                ]
+                if raw_repls and not repls:
+                    if not dry_run:
+                        self.downloads_repo.update(int(old_dl["id"]), {"cleanup_status": "none"})
+                    continue
                 if not repls:
-                    old_eps = set(old_dl.get("episodes") or [])
                     repls = [
                         r
                         for r in all_with_tmdb
@@ -1361,7 +1466,7 @@ class AutoDownloadPlanner:
                         and int(r.get("season") or 1) == int(old_dl.get("season") or 1)
                         and r.get("status") in ("pushed", "completed")
                         and int(r["id"]) > int(old_dl["id"])
-                        and (not old_eps or old_eps.issubset(set(r.get("episodes") or [])))
+                        and _can_supersede_record(old_dl, int(r.get("season") or 1), r.get("episodes") or [])
                     ]
                 if not repls:
                     pending += 1

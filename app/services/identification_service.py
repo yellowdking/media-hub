@@ -18,8 +18,8 @@ from app.db.repositories import (
     SubscriptionsRepo,
     TmdbCatalogRepo,
 )
-from app.domain.models import norm_title
-from app.domain.parser import parse_torrent_title
+from app.domain.models import ParsedTorrent, norm_title
+from app.domain.parser import is_valid_title_alias, parse_torrent_title
 from app.domain.renamer_logic import (
     SUB_EXTS,
     VIDEO_EXTS,
@@ -31,6 +31,34 @@ from app.domain.spec import build_spec_profile
 from app.services.tmdb_resolver import TmdbResolver
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_manual_keys_from_parsed(parsed: ParsedTorrent) -> list[str]:
+    """Extract clean title keys for permanent TMDB bindings without release specs or bare colon prefixes."""
+    raw_cands: list[str] = []
+    title_cn = (parsed.title_cn or "").strip()
+    if title_cn:
+        raw_cands.append(title_cn)
+    for alias in parsed.cn_aliases:
+        a = (alias or "").strip()
+        if not a:
+            continue
+        if title_cn and (title_cn.startswith(a + ":") or title_cn.startswith(a + "：")):
+            continue
+        raw_cands.append(a)
+    if parsed.title_en:
+        raw_cands.append(parsed.title_en)
+
+    clean_keys = [
+        norm_title(c)
+        for c in raw_cands
+        if is_valid_title_alias(c) and norm_title(c)
+    ]
+    if not clean_keys and parsed.main_title and is_valid_title_alias(parsed.main_title):
+        nk = norm_title(parsed.main_title)
+        if nk:
+            clean_keys.append(nk)
+    return list(dict.fromkeys(clean_keys))
 
 
 class IdentificationService:
@@ -156,7 +184,7 @@ class IdentificationService:
         if raw_text.strip():
             clean_raw = strip_tmdb_tag(raw_text.strip())
             rp = parse_torrent_title(clean_raw)
-            norm_keys.extend([norm_title(c) for c in [*rp.all_title_candidates, rp.main_title] if norm_title(c)])
+            norm_keys.extend(_clean_manual_keys_from_parsed(rp))
             title_cn = title_cn or rp.title_cn
             title_en = title_en or rp.title_en
             parsed_year = rp.year
@@ -166,15 +194,14 @@ class IdentificationService:
             if not item:
                 raise ValueError("待识别记录不存在")
             parsed = parse_torrent_title(item["raw_title"])
-            norm_keys.extend(
-                [
-                    item["norm_key"],
-                    norm_title(item.get("title_guess") or ""),
-                    norm_title(item.get("title_en") or ""),
-                    *(norm_title(c) for c in parsed.all_title_candidates),
-                    norm_title(parsed.main_title),
-                ]
-            )
+            ident_extra = [
+                norm_title(item.get("title_guess") or ""),
+                norm_title(item.get("title_en") or ""),
+                *_clean_manual_keys_from_parsed(parsed),
+            ]
+            if is_valid_title_alias(item["norm_key"]):
+                norm_keys.append(item["norm_key"])
+            norm_keys.extend(k for k in ident_extra if is_valid_title_alias(k))
             title_cn = item.get("title_guess") or parsed.title_cn
             title_en = item.get("title_en") or parsed.title_en
             parsed_year = parsed_year or item.get("year") or parsed.year
@@ -185,7 +212,7 @@ class IdentificationService:
                 r = self.rss_items_repo.get(gk)
                 if r:
                     p = parse_torrent_title(r["raw_title"])
-                    norm_keys.extend([norm_title(c) for c in p.all_title_candidates] + [norm_title(p.main_title)])
+                    norm_keys.extend(_clean_manual_keys_from_parsed(p))
                     if not title_cn:
                         title_cn = p.title_cn
                     if not title_en:
@@ -205,7 +232,7 @@ class IdentificationService:
             ]
             for rt in rebind_raws:
                 p = parse_torrent_title(strip_tmdb_tag(rt))
-                norm_keys.extend(norm_title(c) for c in [*p.all_title_candidates, p.main_title] if norm_title(c))
+                norm_keys.extend(_clean_manual_keys_from_parsed(p))
                 if not title_cn and p.title_cn:
                     title_cn = p.title_cn
                 if not title_en and p.title_en:
@@ -216,7 +243,9 @@ class IdentificationService:
         elif old_tmdb_id is not None and old_tmdb_kind:
             self.rss_items_repo.rebind_tmdb(int(old_tmdb_id), old_tmdb_kind, int(tmdb_id), tmdb_kind)
 
-        dedup_keys = list(dict.fromkeys(k for k in norm_keys if k))
+        raw_dedup = list(dict.fromkeys(k for k in norm_keys if k))
+        clean_dedup = [k for k in raw_dedup if is_valid_title_alias(k)]
+        dedup_keys = clean_dedup or raw_dedup
         learned = self.tmdb_resolver.learn_manual_mapping(
             norm_keys=dedup_keys,
             tmdb_id=int(tmdb_id),

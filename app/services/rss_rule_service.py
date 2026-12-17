@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
-from app.clients.qbittorrent import QbClientPool
+from app.clients.qbittorrent import PermanentTorrentError, QbClientPool
 from app.clients.rss import redact_rss_secrets
 from app.db.repositories import (
     DownloadsRepo,
@@ -396,6 +396,25 @@ class RssRuleService:
                                 logger.debug("RSS 规则推种预重命名未完成 (%s): %s", th, exc)
                         pushed += 1
                         rule_pushed += 1
+                    except PermanentTorrentError as exc:
+                        err_msg = redact_rss_secrets(str(exc))
+                        failed += 1
+                        errors.append(f"{rule['name']}: {err_msg}")
+                        if gk:
+                            self.rss_items_repo.delete_by_guid_keys([gk])
+                        self.rss_rules_repo.upsert_history(
+                            rule_id=rid,
+                            feed_id=fid,
+                            guid_key=gk,
+                            raw_title=row["raw_title"],
+                            enclosure_bytes=eb,
+                            qb_client=qb_name,
+                            category=cat,
+                            save_path=save_path,
+                            status="failed",
+                            error_msg=err_msg[:300],
+                            retry_delta=MAX_FAILED_RETRIES,
+                        )
                     except Exception as exc:
                         err_msg = redact_rss_secrets(str(exc))
                         failed += 1

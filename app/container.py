@@ -111,6 +111,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         pending_ident_repo=pending_ident_repo,
         tmdb_resolver=tmdb_resolver,
         downloads_repo=downloads_repo,
+        rss_rules_repo=rss_rules_repo,
     )
     wall_service = MediaWallService(
         settings_repo=settings_repo,

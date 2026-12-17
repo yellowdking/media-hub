@@ -377,6 +377,9 @@ class MediaWallService:
         max_emby_s = max(s for s, _ in emby_eps_map)
         max_emby_se = max(emby_eps_map)
         cat_row = self.catalog_repo.get(tid, "tv")
+        known_max_s = int((cat_row or {}).get("number_of_seasons") or 0)
+        cat_status = str((cat_row or {}).get("status") or "")
+        is_ended_cat = bool((cat_row or {}).get("is_ended")) or cat_status in ("Ended", "Canceled")
         for row, parsed, _ in grp.get("items", []):
             raw_s = int(parsed.season or 1)
             cand_eps = list(parsed.episodes) or (
@@ -394,12 +397,16 @@ class MediaWallService:
                         tmdb_id=tid,
                         cat_row=cat_row,
                     )
+                    if is_ended_cat and known_max_s >= 1 and ms > known_max_s:
+                        continue
                     if (ms, me) not in emby_eps_map and (ms > max_emby_s or (ms, me) > max_emby_se):
                         return True
             elif parsed.is_complete_pack:
                 ms, _ = map_and_normalize_episode(
                     [parsed.main_title, row["raw_title"]], raw_s, 1, offset_rules, tmdb_id=tid, cat_row=cat_row
                 )
+                if is_ended_cat and known_max_s >= 1 and ms > known_max_s:
+                    continue
                 if ms > max_emby_s:
                     return True
         return False

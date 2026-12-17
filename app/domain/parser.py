@@ -91,7 +91,11 @@ _SPINOFF_QUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _REGION_PREFIX_RE = re.compile(
-    r"^(?:\[(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧)\]\s*|(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧|泰剧|马剧|韩剧|日剧|美剧|英剧|港剧|台剧|陆剧|国产剧)\s*[|｜:：]?\s*)+"
+    r"^(?:"
+    r"\[(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|连载|完结|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧|韩综|日综|美综|英综|港综|台综|国综|陆综|泰综|综艺|泰剧|马剧|韩剧|日剧|美剧|英剧|港剧|台剧|陆剧|国产剧)\]\s*"
+    r"|(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧|泰剧|马剧|韩剧|日剧|美剧|英剧|港剧|台剧|陆剧|国产剧)\s*[|｜:：]?\s*"
+    r"|(?:连载|韩综|日综|美综|英综|港综|台综|国综|陆综|泰综|综艺)[\s|｜:：]+"
+    r")+"
 )
 _CCTV_PREFIX_RE = re.compile(r"^中央电视台[^\s|【]+频道\s*")
 
@@ -509,14 +513,23 @@ _NON_VIDEO_CAT_RE = re.compile(
 )
 
 
+_RELEASE_FILENAME_NOISE_RE = re.compile(
+    r"(?:4320p|2160p|1080[pi]|720p|web-?dl|webrip|blu-?ray|bdrip|dvdrip|h\.?26[45]|x26[45]|hevc|s\d{1,2}e\d{1,4})",
+    re.IGNORECASE,
+)
+
+
 def is_valid_title_alias(text: str) -> bool:
     """Return True if text is a meaningful show/movie alias rather than subtitle/disc/spec noise."""
-    nk = norm_title(text or "")
+    raw = text or ""
+    nk = norm_title(raw)
     if not nk or nk.isdigit() or len(nk) < 2:
         return False
     if nk in _ALIAS_STOPWORD_KEYS:
         return False
     if any(sub in nk for sub in _ALIAS_POLLUTION_SUBSTRINGS):
+        return False
+    if _RELEASE_FILENAME_NOISE_RE.search(raw) or _RELEASE_FILENAME_NOISE_RE.search(nk):
         return False
     return True
 
@@ -606,6 +619,7 @@ def _extract_en_title(main_title: str) -> str:
 
 def _extract_leading_cn(main_title: str) -> str:
     clean = re.sub(r"\.(?:mkv|mp4|ts|avi|mov|m2ts|webm)$", "", main_title.strip(), flags=re.IGNORECASE)
+    clean = _REGION_PREFIX_RE.sub("", clean).strip()
     m = re.match(
         r"^([\u4e00-\u9fff][\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]{0,36})(?:[\s.]+(?=[A-Za-z0-9])|$)",
         clean,

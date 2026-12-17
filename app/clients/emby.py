@@ -70,21 +70,37 @@ def _merge_stream_specs(ep: dict[str, Any], res: str, is_hdr: bool, is_hfr: bool
 class EmbyClient:
     """Read-only Emby HTTP client (never uses proxy for LAN host)."""
 
-    def __init__(self, url: str, api_key: str, timeout: float = 20.0) -> None:
+    def __init__(self, url: str, api_key: str, timeout: float = 45.0) -> None:
         self.url = url.strip().rstrip("/")
         self.api_key = api_key.strip()
         self.timeout = timeout
 
-    def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+    def _request_json(self, client: httpx.Client, path: str, params: dict[str, Any] | None = None) -> Any:
         if not self.url or not self.api_key:
             raise ValueError("未配置 Emby 地址或 API Key")
         query = {"api_key": self.api_key}
         if params:
             query.update(params)
-        with httpx.Client(timeout=self.timeout, trust_env=False) as client:
-            resp = client.get(f"{self.url}{path}", params=query)
-            resp.raise_for_status()
-            return resp.json()
+        for attempt in range(3):
+            try:
+                resp = client.get(f"{self.url}{path}", params=query)
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500 or attempt >= 2:
+                    raise
+                time.sleep(1.0 * (attempt + 1))
+            except httpx.TransportError:
+                if attempt >= 2:
+                    raise
+                time.sleep(1.0 * (attempt + 1))
+        raise RuntimeError("Emby 请求失败")
+
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        if not self.url or not self.api_key:
+            raise ValueError("未配置 Emby 地址或 API Key")
+        with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0), trust_env=False) as client:
+            return self._request_json(client, path, params)
 
     def ping(self) -> tuple[bool, int, str]:
         start = time.monotonic()
@@ -129,45 +145,47 @@ class EmbyClient:
     def list_all_episodes_paginated(self, page_size: int = 2000) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         offset = 0
-        while True:
-            data = self._get(
-                "/emby/Items",
-                {
-                    "IncludeItemTypes": "Episode",
-                    "Recursive": "true",
-                    "Fields": "Path,MediaStreams",
-                    "Limit": str(page_size),
-                    "StartIndex": str(offset),
-                },
-            )
-            batch = data.get("Items") or []
-            total = int(data.get("TotalRecordCount") or 0)
-            if not batch:
-                break
-            for ep in batch:
-                series_id = str(ep.get("SeriesId") or "").strip()
-                season = ep.get("ParentIndexNumber")
-                episode = ep.get("IndexNumber")
-                if not series_id or season is None or episode is None:
-                    continue
-                path = ep.get("Path") or ""
-                res = infer_resolution_from_path(path)
-                is_hdr, is_hfr = infer_hdr_hfr_from_path(path)
-                res, is_hdr, is_hfr = _merge_stream_specs(ep, res, is_hdr, is_hfr)
-                results.append(
+        with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0), trust_env=False) as client:
+            while True:
+                data = self._request_json(
+                    client,
+                    "/emby/Items",
                     {
-                        "emby_series_id": series_id,
-                        "season": int(season),
-                        "episode": int(episode),
-                        "path": path,
-                        "resolution": res,
-                        "is_hdr": is_hdr,
-                        "is_hfr": is_hfr,
-                    }
+                        "IncludeItemTypes": "Episode",
+                        "Recursive": "true",
+                        "Fields": "Path,MediaStreams",
+                        "Limit": str(page_size),
+                        "StartIndex": str(offset),
+                    },
                 )
-            offset += len(batch)
-            if (total > 0 and offset >= total) or len(batch) < page_size:
-                break
+                batch = data.get("Items") or []
+                total = int(data.get("TotalRecordCount") or 0)
+                if not batch:
+                    break
+                for ep in batch:
+                    series_id = str(ep.get("SeriesId") or "").strip()
+                    season = ep.get("ParentIndexNumber")
+                    episode = ep.get("IndexNumber")
+                    if not series_id or season is None or episode is None:
+                        continue
+                    path = ep.get("Path") or ""
+                    res = infer_resolution_from_path(path)
+                    is_hdr, is_hfr = infer_hdr_hfr_from_path(path)
+                    res, is_hdr, is_hfr = _merge_stream_specs(ep, res, is_hdr, is_hfr)
+                    results.append(
+                        {
+                            "emby_series_id": series_id,
+                            "season": int(season),
+                            "episode": int(episode),
+                            "path": path,
+                            "resolution": res,
+                            "is_hdr": is_hdr,
+                            "is_hfr": is_hfr,
+                        }
+                    )
+                offset += len(batch)
+                if (total > 0 and offset >= total) or len(batch) < page_size:
+                    break
         return results
 
     def list_series_episodes(self, emby_series_id: str) -> list[dict[str, Any]]:
