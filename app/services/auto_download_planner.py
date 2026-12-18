@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
-from app.clients.qbittorrent import PermanentTorrentError, QbClientPool
+from app.clients.qbittorrent import PermanentTorrentError, QbClientPool, is_url_jwt_expired
 from app.clients.rss import redact_rss_secrets
 from app.db.repositories import (
     DownloadsRepo,
@@ -892,6 +892,7 @@ class AutoDownloadPlanner:
             upgraded = 0
             skipped_dup = 0
             errors: list[str] = []
+            expired_guids: list[str] = []
 
             for key, grp in grouped.items():
                 if only_tmdb is not None and key != only_tmdb:
@@ -1016,6 +1017,10 @@ class AutoDownloadPlanner:
                 pack_buckets: dict[int, list[tuple[int, dict[str, Any], ParsedTorrent, SpecProfile, list[int], bool, float]]] = {}
                 for row, parsed, sp in grp["items"]:
                     row_gk = str(row.get("guid_key") or "")
+                    if is_url_jwt_expired(str(row.get("download_url") or "")):
+                        if row_gk:
+                            expired_guids.append(row_gk)
+                        continue
                     if row_gk and row_gk in self._failed_guids:
                         fail_cnt, fail_ts = self._failed_guids[row_gk]
                         if fail_cnt >= _MAX_FAILED_RETRIES or (now_mono - fail_ts) < _FAILED_RETRY_COOLDOWN_SEC:
@@ -1169,7 +1174,11 @@ class AutoDownloadPlanner:
                             continue
 
                     if not peps:
-                        if not self.downloads_repo.has_title_pushed(prow["raw_title"], include_dry_run=dry_run):
+                        if not self._has_already_pushed(
+                            prow["raw_title"],
+                            guid_key=str(prow.get("guid_key") or ""),
+                            include_dry_run=dry_run,
+                        ):
                             if _try_push(
                                 prow, pparsed, psp, pml, ms, [-1], is_upgrade=bool(sentinel_qb or sentinel_dl), old_rec=sentinel_dl
                             ):
@@ -1230,7 +1239,11 @@ class AutoDownloadPlanner:
                         )
 
                         if is_mid_season_or_unowned or has_unfillable_missing or mostly_missing:
-                            if not self.downloads_repo.has_title_pushed(prow["raw_title"], include_dry_run=dry_run):
+                            if not self._has_already_pushed(
+                                prow["raw_title"],
+                                guid_key=str(prow.get("guid_key") or ""),
+                                include_dry_run=dry_run,
+                            ):
                                 if _try_push(
                                     prow,
                                     pparsed,
@@ -1238,8 +1251,9 @@ class AutoDownloadPlanner:
                                     pml,
                                     ms,
                                     peps,
-                                    is_upgrade=False,
-                                    old_rec=None,
+                                    is_upgrade=bool(upg_old_recs),
+                                    old_rec=upg_old_recs[0] if upg_old_recs else None,
+                                    extra_old_recs=upg_old_recs[1:] if len(upg_old_recs) > 1 else None,
                                     wanted_eps=wanted_pack_eps,
                                 ):
                                     covered_episodes.update((ms, ep, "") for ep in peps)
@@ -1247,7 +1261,11 @@ class AutoDownloadPlanner:
                                 skipped_dup += 1
                                 covered_episodes.update((ms, ep, "") for ep in peps)
                         elif is_upgrade_on_owned:
-                            if not self.downloads_repo.has_title_pushed(prow["raw_title"], include_dry_run=dry_run):
+                            if not self._has_already_pushed(
+                                prow["raw_title"],
+                                guid_key=str(prow.get("guid_key") or ""),
+                                include_dry_run=dry_run,
+                            ):
                                 if _try_push(
                                     prow,
                                     pparsed,
@@ -1399,6 +1417,51 @@ class AutoDownloadPlanner:
                         mapped_all = [(ms, me)]
                         ep_arg = [0] if tkind == "movie" else []
 
+                    all_old_recs: list[dict[str, Any]] = []
+                    seen_old_ids: set[int] = set()
+                    if action == "upgrade" and dl_rec is not None and dl_rec.get("id"):
+                        all_old_recs.append(dl_rec)
+                        seen_old_ids.add(int(dl_rec["id"]))
+                    for ms_i, me_i in mapped_all:
+                        if (ms_i, me_i) == (ms, me):
+                            continue
+                        if ep_part:
+                            sib_qb = self._qb_part_inv.get((tid, tkind, ms_i, me_i, ep_part)) or qb_inv.get(
+                                (tid, tkind, ms_i, -1)
+                            )
+                            cand_sib_dl = dl_best.get((tid, tkind, ms_i, me_i))
+                            if cand_sib_dl and (parse_torrent_title(cand_sib_dl["raw_title"]).episode_part or "") != ep_part:
+                                sib_dl = None
+                            else:
+                                sib_dl = cand_sib_dl or dl_best.get((tid, tkind, ms_i, -1))
+                        else:
+                            sib_qb = qb_inv.get((tid, tkind, ms_i, me_i)) or qb_inv.get((tid, tkind, ms_i, -1))
+                            sib_dl = dl_best.get((tid, tkind, ms_i, me_i)) or dl_best.get((tid, tkind, ms_i, -1))
+                        if not sib_dl or not sib_dl.get("id"):
+                            continue
+                        sid_int = int(sib_dl["id"])
+                        if sid_int in seen_old_ids or not _can_supersede_record(sib_dl, ms, ep_arg):
+                            continue
+                        sib_act, _ = evaluate_episode_action(
+                            cand_match_level=best_ml,
+                            cand_tier=best_sp.tier,
+                            cand_score=best_sp.score,
+                            cand_gb=best_parsed.per_episode_gb,
+                            cand_res=best_sp.resolution,
+                            cand_label=best_sp.label,
+                            qb_entry=sib_qb,
+                            in_emby=False,
+                            emby_ep=None,
+                            dl_rec=sib_dl,
+                            sub=sub,
+                            cand_is_hfr=best_sp.is_hfr,
+                            cand_source=best_sp.source,
+                            cand_is_hdr=best_sp.is_hdr,
+                        )
+                        if sib_act == "upgrade":
+                            all_old_recs.append(sib_dl)
+                            seen_old_ids.add(sid_int)
+
                     if _try_push(
                         best_row,
                         best_parsed,
@@ -1406,8 +1469,9 @@ class AutoDownloadPlanner:
                         best_ml,
                         ms,
                         ep_arg,
-                        is_upgrade=(action == "upgrade"),
-                        old_rec=dl_rec,
+                        is_upgrade=(action == "upgrade") or bool(all_old_recs),
+                        old_rec=all_old_recs[0] if all_old_recs else None,
+                        extra_old_recs=all_old_recs[1:] if len(all_old_recs) > 1 else None,
                     ):
                         for ms_i, me_i in mapped_all:
                             covered_episodes.add((ms_i, me_i, ep_part))
@@ -1425,6 +1489,12 @@ class AutoDownloadPlanner:
                         else:
                             skipped_dup += 1
                             covered_episodes.update((ms, ep, "") for ep in peps)
+
+            if not dry_run and expired_guids:
+                unique_expired = list(dict.fromkeys(expired_guids))
+                self.rss_items_repo.delete_by_guid_keys(unique_expired)
+                for gk in unique_expired:
+                    self._failed_guids.pop(gk, None)
 
             return {
                 "dry_run": dry_run,

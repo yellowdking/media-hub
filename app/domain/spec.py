@@ -810,6 +810,7 @@ def evaluate_episode_action(
         targ_dr = (sub.get("target_dr") or "").upper()
         emby_path_low = os.path.basename(emby_path).lower() or emby_path.lower()
         emby_is_disc = any(k in emby_path_low for k in ("bluray", "blu-ray", "remux"))
+        emby_is_blind_strm = emby_path_low.endswith(".strm") and not emby_hdr and not explicit_sdr and not emby_hfr
         cand_rr = RES_RANK.get(normalize_resolution(cand_res), 0)
         emby_rr = RES_RANK.get(normalize_resolution(emby_res), 0)
         targ_rr = RES_RANK.get(normalize_resolution(targ_res), 4)
@@ -818,7 +819,13 @@ def evaluate_episode_action(
             return "upgrade", f"库内 {emby_res} 升级 {cand_label}"
         if eff_hdr and (targ_dr in ("HDR", "DV_HDR") or cand_match_level == 2) and cand_match_level >= 1 and not emby_hdr and explicit_sdr:
             return "upgrade", f"库内 SDR 升级 {cand_label}"
-        if cand_match_level == 2 and cand_is_hfr and not emby_hfr and not (emby_is_disc and cand_source not in ("BluRay", "REMUX")):
+        if (
+            cand_match_level == 2
+            and cand_is_hfr
+            and not emby_hfr
+            and not emby_is_blind_strm
+            and not (emby_is_disc and cand_source not in ("BluRay", "REMUX"))
+        ):
             return "upgrade", f"库内低帧率升级 {cand_label}"
         if cand_match_level == 2 and cand_source == "REMUX" and "remux" not in emby_path_low:
             return "upgrade", f"库内片源升级 REMUX ({cand_label})"

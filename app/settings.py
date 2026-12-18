@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-APP_VERSION = "1.15.10"
+APP_VERSION = "1.15.11"
 
 
 @dataclass(frozen=True)

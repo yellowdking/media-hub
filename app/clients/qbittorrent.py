@@ -115,8 +115,8 @@ _TORRENT_BYTES_CACHE: dict[str, tuple[float, bytes]] = {}
 _TORRENT_BYTES_TTL_SEC = 1800.0
 
 
-def _check_expired_url_jwt(url: str, skew_seconds: int = 60) -> None:
-    """Reject expired JWT download tokens locally before touching upstream tracker endpoints."""
+def is_url_jwt_expired(url: str, skew_seconds: int = 60) -> bool:
+    """Return True if any embedded JWT token in the URL has already expired."""
     now_ts = time.time()
     for m in _JWT_TOKEN_RE.finditer(url or ""):
         parts = m.group(0).split(".")
@@ -130,7 +130,14 @@ def _check_expired_url_jwt(url: str, skew_seconds: int = 60) -> None:
             continue
         exp = payload.get("exp") if isinstance(payload, dict) else None
         if isinstance(exp, (int, float)) and exp > 0 and float(exp) < (now_ts - skew_seconds):
-            raise PermanentTorrentError("种子下载链接签名已过期")
+            return True
+    return False
+
+
+def _check_expired_url_jwt(url: str, skew_seconds: int = 60) -> None:
+    """Reject expired JWT download tokens locally before touching upstream tracker endpoints."""
+    if is_url_jwt_expired(url, skew_seconds=skew_seconds):
+        raise PermanentTorrentError("种子下载链接签名已过期")
 
 
 def download_torrent_bytes(url: str, *, proxy: str = "", timeout: float = 20.0) -> bytes:

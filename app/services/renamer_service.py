@@ -88,7 +88,7 @@ class RenamerService:
         self.tmdb_mappings_repo = tmdb_mappings_repo
         self.pending_ident_repo = pending_ident_repo
         self.rss_rules_repo = rss_rules_repo
-        self._run_lock = threading.Lock()
+        self._run_lock = threading.RLock()
         self._verified_clean_hashes: set[str] = set()
         self._unidentified_retry_after: dict[str, float] = {}
 
@@ -532,49 +532,55 @@ class RenamerService:
         all_rss: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Rename a paused torrent's files and folder via QB API before starting download."""
-        eff_dry_run = bool(self.settings_repo.get("mode").get("renamer_dry_run", True)) if dry_run is None else bool(dry_run)
-        t_hash = str(getattr(torrent, "hash", "") or "")
-        save_path = (getattr(torrent, "save_path", "") or "").replace("\\", "/").rstrip("/")
-        resolved_tid, ops, applied_rule_ids = self._plan_qb_torrent_ops(
-            client_cfg,
-            torrent,
-            known_tmdb_id=known_tmdb_id,
-            manual_override=manual_override,
-            all_downloads=all_downloads,
-            all_rss=all_rss,
-        )
-        executed = 0
-        failed = 0
-        out: list[dict[str, Any]] = []
-        for op in ops:
-            old_rel, new_rel, is_dir = op["old_path"], op["new_path"], bool(op["is_dir"])
-            out.append({**op, "rule": "下载前自动重命名", "dry_run": eff_dry_run})
-            if eff_dry_run:
-                continue
-            try:
-                if is_dir:
-                    self.qb_pool.rename_folder(client_cfg, t_hash, old_rel, new_rel)
-                else:
-                    self.qb_pool.rename_file(client_cfg, t_hash, old_rel, new_rel)
-                self.renamer_repo.add_history(None, old_rel, new_rel, "renamed")
-                executed += 1
-            except Exception as exc:
-                self.renamer_repo.add_history(None, old_rel, new_rel, "failed", str(exc))
-                failed += 1
-        if not eff_dry_run and executed > 0 and applied_rule_ids:
-            for rid in applied_rule_ids:
-                self.renamer_repo.mark_applied(rid, f"qb:{t_hash.lower()}")
-                for op in ops:
-                    if not op["is_dir"] and save_path:
-                        full_new = Path(save_path, op["new_path"]).as_posix()
-                        self.renamer_repo.mark_applied(rid, full_new, self._file_inode_key(full_new))
-        return {
-            "matched": len(ops),
-            "executed": executed,
-            "failed": failed,
-            "tmdb_id": resolved_tid,
-            "ops": out,
-        }
+        with self._run_lock:
+            eff_dry_run = bool(self.settings_repo.get("mode").get("renamer_dry_run", True)) if dry_run is None else bool(dry_run)
+            t_hash = str(getattr(torrent, "hash", "") or "")
+            save_path = (getattr(torrent, "save_path", "") or "").replace("\\", "/").rstrip("/")
+            resolved_tid, ops, applied_rule_ids = self._plan_qb_torrent_ops(
+                client_cfg,
+                torrent,
+                known_tmdb_id=known_tmdb_id,
+                manual_override=manual_override,
+                all_downloads=all_downloads,
+                all_rss=all_rss,
+            )
+            executed = 0
+            failed = 0
+            out: list[dict[str, Any]] = []
+            for op in ops:
+                old_rel, new_rel, is_dir = op["old_path"], op["new_path"], bool(op["is_dir"])
+                out.append({**op, "rule": "下载前自动重命名", "dry_run": eff_dry_run})
+                if eff_dry_run:
+                    continue
+                try:
+                    if is_dir:
+                        self.qb_pool.rename_folder(client_cfg, t_hash, old_rel, new_rel)
+                    else:
+                        self.qb_pool.rename_file(client_cfg, t_hash, old_rel, new_rel)
+                    self.renamer_repo.add_history(None, old_rel, new_rel, "renamed")
+                    executed += 1
+                except Exception as exc:
+                    self.renamer_repo.add_history(None, old_rel, new_rel, "failed", str(exc))
+                    failed += 1
+            if not eff_dry_run and executed > 0 and applied_rule_ids:
+                for rid in applied_rule_ids:
+                    self.renamer_repo.mark_applied(rid, f"qb:{t_hash.lower()}")
+                    for op in ops:
+                        if not op["is_dir"] and save_path:
+                            full_new = Path(save_path, op["new_path"]).as_posix()
+                            self.renamer_repo.mark_applied(rid, full_new, self._file_inode_key(full_new))
+            if not eff_dry_run and failed == 0 and t_hash:
+                tmdb_enabled = bool(self._tmdb_rename_cfg().get("enabled", True))
+                if resolved_tid is not None or not tmdb_enabled:
+                    self._verified_clean_hashes.add(t_hash.lower())
+                    self._unidentified_retry_after.pop(t_hash.lower(), None)
+            return {
+                "matched": len(ops),
+                "executed": executed,
+                "failed": failed,
+                "tmdb_id": resolved_tid,
+                "ops": out,
+            }
 
     def preview_qb_pre_download(self) -> list[dict[str, Any]]:
         """Preview pending renames across torrents in chase targets and configured TMDB scan_dirs."""
