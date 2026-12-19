@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -75,12 +76,14 @@ class TmdbResolver:
         self._emby_by_tmdb: dict[int, dict[str, Any]] = {}
         self._miss_cache: dict[tuple[str, str, int | None], tuple[float, dict[str, Any]]] = {}
         self._seasons_meta_attempted: set[int] = set()
+        self._s1_eps_attempted: dict[int, float] = {}
         self._poster_sem = threading.BoundedSemaphore(6)
 
     def clear_miss_cache(self) -> None:
         with self._lock:
             self._miss_cache.clear()
             self._seasons_meta_attempted.clear()
+            self._s1_eps_attempted.clear()
 
     def get_proxy_url(self) -> str:
         return (self.settings_repo.get("proxy").get("url") or "").strip()
@@ -641,6 +644,12 @@ class TmdbResolver:
                     "season": int(next_ep["season_number"]),
                     "episode": int(next_ep["episode_number"]),
                 }
+            if int(details.get("number_of_seasons") or 0) == 1:
+                prev_meta = (existing or {}).get("seasons_meta") or {}
+                if isinstance(prev_meta, dict) and prev_meta.get("s1_episodes"):
+                    seasons_meta["s1_episodes"] = prev_meta["s1_episodes"]
+                    if prev_meta.get("s1_episodes_fetched_at"):
+                        seasons_meta["s1_episodes_fetched_at"] = prev_meta["s1_episodes_fetched_at"]
 
         return self.catalog_repo.upsert(
             {
@@ -691,6 +700,70 @@ class TmdbResolver:
             )
         except Exception:
             return cat_row
+
+    def ensure_s1_episodes_meta(
+        self,
+        tmdb_id: int,
+        tmdb_kind: str = "tv",
+        parsed_media_type: str = "",
+    ) -> dict[str, Any] | None:
+        cat_row = self.ensure_seasons_meta(tmdb_id, tmdb_kind, parsed_media_type)
+        if tmdb_kind != "tv" or not cat_row:
+            return cat_row
+        meta = cat_row.get("seasons_meta") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        n_seasons = int(cat_row.get("number_of_seasons") or 0)
+        counts = meta.get("counts") or {}
+        if n_seasons != 1 and not (n_seasons == 0 and isinstance(counts, dict) and {str(k) for k in counts} == {"1"}):
+            return cat_row
+
+        fetched_at = str(meta.get("s1_episodes_fetched_at") or "").strip()
+        if meta.get("s1_episodes") and fetched_at:
+            try:
+                dt = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - dt).total_seconds() < 43200.0:
+                    return cat_row
+            except ValueError:
+                pass
+
+        tid_int = int(tmdb_id)
+        now_mono = time.monotonic()
+        with self._lock:
+            last_try = self._s1_eps_attempted.get(tid_int)
+            if last_try is not None and (now_mono - last_try) < 1800.0:
+                return cat_row
+            self._s1_eps_attempted[tid_int] = now_mono
+
+        tmdb = self.get_tmdb_client()
+        if tmdb is None:
+            return cat_row
+        try:
+            eps = tmdb.get_season_episodes(tid_int, 1)
+        except Exception as exc:
+            logger.debug("TMDB S01 分集列表拉取失败 (%s): %s", tid_int, exc)
+            return cat_row
+
+        compact = [
+            {
+                "episode_number": int(e["episode_number"]),
+                "air_date": str(e.get("air_date") or ""),
+            }
+            for e in (eps or [])
+            if int(e.get("episode_number") or 0) > 0
+        ]
+        if not compact:
+            return cat_row
+
+        new_meta = dict(meta)
+        new_meta["s1_episodes"] = compact
+        new_meta["s1_episodes_fetched_at"] = datetime.now(timezone.utc).isoformat()
+        updated = self.catalog_repo.upsert({**cat_row, "seasons_meta": new_meta})
+        with self._lock:
+            self._catalog[(tid_int, "tv")] = updated
+        return updated
 
     def learn_manual_mapping(
         self,

@@ -1312,8 +1312,17 @@ class DownloadsRepo:
         return [self._hydrate(r) for r in rows]
 
     def update(self, download_id: int, fields: dict[str, Any]) -> None:
-        allowed = {"torrent_hash", "status", "cleanup_status", "save_path", "tmdb_id", "tmdb_kind", "title"}
-        filtered = {k: v for k, v in fields.items() if k in allowed}
+        allowed = {"torrent_hash", "status", "cleanup_status", "save_path", "tmdb_id", "tmdb_kind", "title", "season", "episodes"}
+        filtered: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "season":
+                filtered["season"] = int(v)
+            elif k == "episodes":
+                filtered["episodes_json"] = json.dumps([int(x) for x in (v or [])])
+            else:
+                filtered[k] = v
         if not filtered:
             return
         filtered["updated_at"] = utc_now_iso()

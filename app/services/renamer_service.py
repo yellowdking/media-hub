@@ -37,6 +37,7 @@ from app.domain.renamer_logic import (
 )
 from app.domain.spec import matches_offset_pattern, matches_offset_qualifiers, normalize_tmdb_season_episode
 from app.domain.target_scope import is_client_in_chase_scope, is_torrent_in_chase_scope, list_chase_targets
+from app.services.auto_offset import ensure_auto_single_season_offset_rule
 from app.services.tmdb_resolver import TmdbResolver
 
 logger = logging.getLogger(__name__)
@@ -318,7 +319,8 @@ class RenamerService:
         manual_override: bool = False,
         all_downloads: list[dict[str, Any]] | None = None,
         all_rss: list[dict[str, Any]] | None = None,
-    ) -> tuple[int | None, list[dict[str, Any]]]:
+        persist_auto_rules: bool = True,
+    ) -> tuple[int | None, list[dict[str, Any]], list[int]]:
         t_hash = str(getattr(torrent, "hash", "") or "")
         t_name = str(getattr(torrent, "name", "") or "")
         save_path = (getattr(torrent, "save_path", "") or "").replace("\\", "/").rstrip("/")
@@ -445,8 +447,19 @@ class RenamerService:
             tmdb_hit = bool(r.tmdb_id and resolved_tid and int(r.tmdb_id) == int(resolved_tid)) and matches_offset_qualifiers(
                 r.match_pattern, match_refs
             )
-            if not r.match_pattern or tmdb_hit:
-                eff_rules.append(replace(r, match_pattern="") if tmdb_hit else r)
+            if r.tmdb_id is not None:
+                if tmdb_hit:
+                    eff_rules.append(replace(r, match_pattern=""))
+                    if r.id is not None:
+                        eligible_rule_ids.append(r.id)
+                elif resolved_tid is None and r.match_pattern and any(
+                    matches_offset_pattern(r.match_pattern, ref) for ref in match_refs if ref
+                ):
+                    eff_rules.append(replace(r, match_pattern=""))
+                    if r.id is not None:
+                        eligible_rule_ids.append(r.id)
+            elif not r.match_pattern:
+                eff_rules.append(r)
                 if r.id is not None:
                     eligible_rule_ids.append(r.id)
             elif any(matches_offset_pattern(r.match_pattern, ref) for ref in match_refs if ref):
@@ -465,6 +478,8 @@ class RenamerService:
         if not applied_rule_ids and resolved_tid and self.tmdb_resolver is not None:
             cat_row = None
             auto_offsets: dict[int, tuple[int, int]] = {}
+            season_eps: dict[int, list[int]] = {}
+            season_sample: dict[int, Any] = {}
             for rf in rel_files:
                 if Path(rf).suffix.lower() not in VIDEO_EXTS:
                     continue
@@ -472,6 +487,8 @@ class RenamerService:
                 if not fp.episodes:
                     continue
                 raw_fs = int(fp.season or 1)
+                season_eps.setdefault(raw_fs, []).extend(int(e) for e in fp.episodes if int(e) > 0)
+                season_sample.setdefault(raw_fs, fp)
                 raw_fe = int(fp.episodes[0])
                 if raw_fs >= 2 or raw_fe > 12:
                     if cat_row is None:
@@ -499,6 +516,57 @@ class RenamerService:
                         episode_pad_width=2,
                     )
                 )
+            for raw_fs, eps_for_s in season_eps.items():
+                if raw_fs < 2 or raw_fs in auto_offsets or not eps_for_s:
+                    continue
+                if cat_row is None:
+                    cat_row = self.tmdb_resolver.ensure_seasons_meta(int(resolved_tid), "tv")
+                if not cat_row or int(cat_row.get("number_of_seasons") or 0) != 1:
+                    continue
+                sample_fp = season_sample[raw_fs]
+                pub_date: Any = None
+                rss_pool = all_rss if all_rss is not None else (
+                    self.rss_items_repo.list(limit=800) if self.rss_items_repo else []
+                )
+                clean_t_key = norm_title(self._strip_tmdb_tag(t_name))
+                for rss_row in rss_pool or []:
+                    r_raw = str(rss_row.get("raw_title") or "")
+                    if not r_raw:
+                        continue
+                    r_tid = rss_row.get("tmdb_id")
+                    if (r_tid and int(r_tid) == int(resolved_tid)) or (
+                        clean_t_key and norm_title(r_raw) == clean_t_key
+                    ):
+                        rp = parse_torrent_title(r_raw)
+                        if int(rp.season or 1) == raw_fs and (set(rp.episodes or []) & set(eps_for_s)):
+                            pub_date = rss_row.get("pub_date")
+                            if pub_date:
+                                break
+                if not pub_date:
+                    pub_date = getattr(torrent, "added_on", None)
+                uniq_eps = sorted(set(eps_for_s))
+                rule_row, _ = ensure_auto_single_season_offset_rule(
+                    renamer_repo=self.renamer_repo,
+                    tmdb_resolver=self.tmdb_resolver,
+                    tmdb_id=int(resolved_tid),
+                    tmdb_kind="tv",
+                    raw_season=raw_fs,
+                    raw_episodes=uniq_eps,
+                    text_candidates=match_refs,
+                    title_en=sample_fp.title_en,
+                    title_cn=sample_fp.title_cn,
+                    main_title=sample_fp.main_title,
+                    pub_date=pub_date,
+                    source_year=sample_fp.year,
+                    is_complete_pack=(len(uniq_eps) >= 2),
+                    pack_episode_count=len(uniq_eps),
+                    persist=persist_auto_rules,
+                )
+                if rule_row:
+                    cfg_rule = replace(self._row_to_config(rule_row), match_pattern="")
+                    eff_rules.append(cfg_rule)
+                    if rule_row.get("id") is not None:
+                        applied_rule_ids.append(int(rule_row["id"]))
 
         planned = plan_qb_torrent_renames(
             rel_files,
@@ -543,6 +611,7 @@ class RenamerService:
                 manual_override=manual_override,
                 all_downloads=all_downloads,
                 all_rss=all_rss,
+                persist_auto_rules=not eff_dry_run,
             )
             executed = 0
             failed = 0
@@ -612,6 +681,7 @@ class RenamerService:
                         t,
                         all_downloads=all_downloads,
                         all_rss=all_rss,
+                        persist_auto_rules=False,
                     )
                     ops.extend(t_ops)
         return ops

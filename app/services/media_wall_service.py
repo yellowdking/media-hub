@@ -119,6 +119,7 @@ class MediaWallService:
             qb_pool=qb_pool,
             tmdb_resolver=tmdb_resolver,
             subs_repo=subs_repo,
+            renamer_repo=renamer_repo,
         )
 
     @property

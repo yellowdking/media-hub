@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from app.clients.emby import infer_explicit_sdr_from_path
@@ -643,6 +644,279 @@ def normalize_tmdb_season_episode(
             acc += c_sk
 
     return season, episode
+
+
+def _parse_iso_date(date_str: str) -> date | None:
+    s = str(date_str or "").strip()[:10]
+    if len(s) < 10:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _parse_pub_date(pub_date: str | float | int | None) -> date | None:
+    if pub_date is None or pub_date == "":
+        return None
+    if isinstance(pub_date, bool):
+        return None
+    if isinstance(pub_date, (int, float)):
+        if pub_date <= 86400:
+            return None
+        try:
+            return datetime.fromtimestamp(float(pub_date), tz=timezone.utc).date()
+        except (OSError, OverflowError, ValueError):
+            return None
+    s = str(pub_date).strip()
+    if not s:
+        return None
+    try:
+        if s.isdigit():
+            val = float(s)
+            if val > 86400:
+                return datetime.fromtimestamp(val, tz=timezone.utc).date()
+            return None
+    except (OSError, OverflowError, ValueError):
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        return dt.date()
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        return dt.date()
+    except Exception:
+        return None
+
+
+def extract_s1_hiatus_segments(
+    s1_episodes: list[dict[str, Any]],
+    *,
+    min_gap_days: int = 21,
+) -> list[dict[str, Any]]:
+    """Split TMDB season 1 episode list into broadcast segments separated by hiatus gaps."""
+    items: list[tuple[int, date | None, str]] = []
+    for e in s1_episodes or []:
+        try:
+            ep_num = int(e.get("episode_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ep_num < 1:
+            continue
+        raw_d = str(e.get("air_date") or "").strip()[:10]
+        d_obj = _parse_iso_date(raw_d)
+        items.append((ep_num, d_obj, d_obj.isoformat() if d_obj else ""))
+    if not items:
+        return []
+    items.sort(key=lambda x: x[0])
+
+    segments: list[dict[str, Any]] = []
+    cur_start_ep = items[0][0]
+    cur_end_ep = items[0][0]
+    cur_start_date = items[0][2]
+    cur_end_date = items[0][2]
+    cur_start_year = items[0][1].year if items[0][1] else None
+    cur_end_year = items[0][1].year if items[0][1] else None
+    prev_dated_ep: int | None = items[0][0] if items[0][1] else None
+    prev_dated_obj: date | None = items[0][1]
+    prev_seg_end_ep = 0
+
+    for ep_num, d_obj, d_iso in items[1:]:
+        if d_obj is not None and prev_dated_obj is not None and prev_dated_ep is not None:
+            gap = (d_obj - prev_dated_obj).days
+            if gap >= min_gap_days and ep_num > prev_dated_ep:
+                segments.append(
+                    {
+                        "offset": prev_seg_end_ep,
+                        "start_ep": cur_start_ep,
+                        "end_ep": cur_end_ep,
+                        "count": cur_end_ep - cur_start_ep + 1,
+                        "start_date": cur_start_date,
+                        "end_date": cur_end_date,
+                        "start_year": cur_start_year,
+                        "end_year": cur_end_year,
+                    }
+                )
+                prev_seg_end_ep = cur_end_ep
+                cur_start_ep = ep_num
+                cur_end_ep = ep_num
+                cur_start_date = d_iso
+                cur_end_date = d_iso
+                cur_start_year = d_obj.year
+                cur_end_year = d_obj.year
+                prev_dated_ep = ep_num
+                prev_dated_obj = d_obj
+                continue
+
+        cur_end_ep = ep_num
+        if d_obj is not None:
+            if not cur_start_date:
+                cur_start_date = d_iso
+                cur_start_year = d_obj.year
+            cur_end_date = d_iso
+            cur_end_year = d_obj.year
+            prev_dated_ep = ep_num
+            prev_dated_obj = d_obj
+
+    segments.append(
+        {
+            "offset": prev_seg_end_ep,
+            "start_ep": cur_start_ep,
+            "end_ep": cur_end_ep,
+            "count": cur_end_ep - cur_start_ep + 1,
+            "start_date": cur_start_date,
+            "end_date": cur_end_date,
+            "start_year": cur_start_year,
+            "end_year": cur_end_year,
+        }
+    )
+    return segments
+
+
+def infer_single_season_offset(
+    *,
+    raw_season: int,
+    raw_episodes: list[int],
+    seasons_meta: dict[str, Any] | None,
+    s1_episodes: list[dict[str, Any]],
+    pub_date: str | float | int | None = None,
+    source_year: int | None = None,
+    show_year: int | None = None,
+    is_complete_pack: bool = False,
+    pack_episode_count: int = 0,
+    show_status: str = "",
+    min_gap_days: int = 21,
+    max_date_diff_days: int = 10,
+) -> dict[str, Any] | None:
+    """Infer reverse S02+ -> S01 offset for single-season TMDB shows via hiatus boundaries + unique anchor."""
+    del show_status  # reserved for future status-aware heuristics
+    if int(raw_season or 1) < 2:
+        return None
+    meta = seasons_meta if isinstance(seasons_meta, dict) else {}
+    raw_counts = meta.get("counts") or {}
+    if not isinstance(raw_counts, dict):
+        return None
+    count_keys = {
+        int(k)
+        for k, v in raw_counts.items()
+        if str(k).isdigit() and int(k) >= 1 and int(v) > 0
+    }
+    if not count_keys or any(k >= 2 for k in count_keys):
+        return None
+
+    cand_segs = [seg for seg in extract_s1_hiatus_segments(s1_episodes, min_gap_days=min_gap_days) if seg["offset"] > 0]
+    if not cand_segs:
+        return None
+
+    ep_air_dates: dict[int, date] = {}
+    for e in s1_episodes or []:
+        try:
+            ep_num = int(e.get("episode_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ep_num >= 1:
+            d_obj = _parse_iso_date(str(e.get("air_date") or ""))
+            if d_obj is not None:
+                ep_air_dates[ep_num] = d_obj
+
+    frontier_eps: set[int] = set()
+    for fk in ("last_aired", "next_aired"):
+        info = meta.get(fk) or {}
+        if isinstance(info, dict) and int(info.get("season") or 0) == 1 and int(info.get("episode") or 0) > 0:
+            frontier_eps.add(int(info["episode"]))
+
+    ref_date = _parse_pub_date(pub_date)
+    clean_eps = sorted({int(e) for e in (raw_episodes or []) if int(e) > 0})
+
+    def _year_ok(seg: dict[str, Any]) -> bool:
+        if source_year is None:
+            return True
+        sy = int(source_year)
+        if show_year is not None and sy == int(show_year):
+            return True
+        seg_sy = seg.get("start_year")
+        seg_ey = seg.get("end_year")
+        return bool(seg_sy is not None and seg_ey is not None and int(seg_sy) <= sy <= int(seg_ey))
+
+    matched_seg: dict[str, Any] | None = None
+    reason = ""
+
+    # Tier 1: frontier match (+ air_date check when both ref_date and target air_date exist)
+    # Complete packs without a matching air_date skip frontier matching to avoid mis-binding old packs.
+    if clean_eps and frontier_eps and (not is_complete_pack or ref_date is not None):
+        probe_ep = max(clean_eps)
+        t1_matches: list[dict[str, Any]] = []
+        for seg in cand_segs:
+            if not _year_ok(seg):
+                continue
+            target_ep = int(seg["offset"]) + probe_ep
+            if not (int(seg["start_ep"]) <= target_ep <= int(seg["end_ep"]) + 1):
+                continue
+            if not any(abs(target_ep - f_ep) <= 1 for f_ep in frontier_eps):
+                continue
+            if is_complete_pack and target_ep not in ep_air_dates:
+                continue
+            if ref_date is not None and target_ep in ep_air_dates:
+                if abs((ep_air_dates[target_ep] - ref_date).days) > max_date_diff_days:
+                    continue
+            t1_matches.append(seg)
+        if len(t1_matches) == 1:
+            matched_seg = t1_matches[0]
+            reason = "frontier"
+
+    # Tier 2: unique air_date match against pub_date (±7 days)
+    if matched_seg is None and clean_eps and ref_date is not None:
+        probe_ep = max(clean_eps)
+        t2_matches: list[dict[str, Any]] = []
+        for seg in cand_segs:
+            if not _year_ok(seg):
+                continue
+            target_ep = int(seg["offset"]) + probe_ep
+            if not (int(seg["start_ep"]) <= target_ep <= int(seg["end_ep"])):
+                continue
+            air_d = ep_air_dates.get(target_ep)
+            if air_d is None:
+                continue
+            if abs((air_d - ref_date).days) <= 7:
+                t2_matches.append(seg)
+        if len(t2_matches) == 1:
+            matched_seg = t2_matches[0]
+            reason = "air_date"
+
+    # Tier 3: unique complete season pack episode count match
+    if matched_seg is None and is_complete_pack:
+        pack_cnt = int(pack_episode_count or 0) or (len(clean_eps) if len(clean_eps) >= 2 else 0)
+        if pack_cnt > 0:
+            t3_matches: list[dict[str, Any]] = []
+            for seg in cand_segs:
+                if not _year_ok(seg):
+                    continue
+                if int(seg["count"]) != pack_cnt:
+                    continue
+                if clean_eps and not (min(clean_eps) == 1 and max(clean_eps) == pack_cnt):
+                    continue
+                t3_matches.append(seg)
+            if len(t3_matches) == 1:
+                matched_seg = t3_matches[0]
+                reason = "pack_count"
+
+    if matched_seg is None:
+        return None
+    max_mapped = max(int(matched_seg["end_ep"]), int(matched_seg["offset"]) + max(clean_eps or [1]))
+    return {
+        "source_season": int(raw_season),
+        "target_season": 1,
+        "episode_offset": int(matched_seg["offset"]),
+        "episode_pad_width": 3 if max_mapped >= 100 else 2,
+        "reason": reason,
+        "segment": matched_seg,
+    }
 
 
 def map_and_normalize_episode(

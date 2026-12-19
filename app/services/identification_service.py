@@ -13,6 +13,7 @@ from app.db.repositories import (
     DownloadsRepo,
     PendingIdentRepo,
     QbRepo,
+    RenamerRepo,
     RssItemsRepo,
     SettingsRepo,
     SubscriptionsRepo,
@@ -27,7 +28,8 @@ from app.domain.renamer_logic import (
     append_tmdb_tag_to_folder,
     strip_tmdb_tag,
 )
-from app.domain.spec import build_spec_profile
+from app.domain.spec import build_spec_profile, map_episode_with_offset_rules
+from app.services.auto_offset import ensure_auto_single_season_offset_rule
 from app.services.tmdb_resolver import TmdbResolver
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,7 @@ class IdentificationService:
         qb_pool: QbClientPool,
         tmdb_resolver: TmdbResolver,
         subs_repo: SubscriptionsRepo | None = None,
+        renamer_repo: RenamerRepo | None = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.rss_items_repo = rss_items_repo
@@ -86,6 +89,7 @@ class IdentificationService:
         self.qb_pool = qb_pool
         self.tmdb_resolver = tmdb_resolver
         self.subs_repo = subs_repo
+        self.renamer_repo = renamer_repo
         self.qb_manager_service: Any = None
         self.renamer_service: Any = None
 
@@ -180,6 +184,7 @@ class IdentificationService:
         title_cn = ""
         title_en = ""
         parsed_year: int | None = None
+        offset_samples: list[tuple[ParsedTorrent, str, Any]] = []
 
         if raw_text.strip():
             clean_raw = strip_tmdb_tag(raw_text.strip())
@@ -188,6 +193,7 @@ class IdentificationService:
             title_cn = title_cn or rp.title_cn
             title_en = title_en or rp.title_en
             parsed_year = rp.year
+            offset_samples.append((rp, clean_raw, None))
 
         if ident_id is not None:
             item = self.pending_ident_repo.get(ident_id)
@@ -206,6 +212,7 @@ class IdentificationService:
             title_en = item.get("title_en") or parsed.title_en
             parsed_year = parsed_year or item.get("year") or parsed.year
             norm_key = item["norm_key"]
+            offset_samples.append((parsed, item["raw_title"], item.get("created_at")))
 
         if guid_keys:
             for gk in guid_keys[:10]:
@@ -218,6 +225,7 @@ class IdentificationService:
                     if not title_en:
                         title_en = p.title_en
                     parsed_year = parsed_year or p.year
+                    offset_samples.append((p, r["raw_title"], r.get("pub_date")))
             self.rss_items_repo.bind_tmdb_for_guid_keys(guid_keys, int(tmdb_id), tmdb_kind)
 
         is_true_rebind = (
@@ -238,6 +246,7 @@ class IdentificationService:
                 if not title_en and p.title_en:
                     title_en = p.title_en
                 parsed_year = parsed_year or p.year
+                offset_samples.append((p, rt, None))
             override_existing = True
             self.rss_items_repo.rebind_tmdb(int(old_tmdb_id), old_tmdb_kind, int(tmdb_id), tmdb_kind)
         elif old_tmdb_id is not None and old_tmdb_kind:
@@ -255,8 +264,64 @@ class IdentificationService:
             title_en=title_en,
             year=parsed_year,
         )
+
+        auto_offset_rules: list[dict[str, Any]] = []
+        if tmdb_kind == "tv" and self.renamer_repo is not None and offset_samples:
+            by_season: dict[int, list[tuple[ParsedTorrent, str, Any]]] = {}
+            for sp_p, sp_raw, sp_pub in offset_samples:
+                sp_s = int(sp_p.season or 1)
+                if sp_s >= 2:
+                    by_season.setdefault(sp_s, []).append((sp_p, sp_raw, sp_pub))
+            for sp_s, grp_samples in by_season.items():
+                agg_eps = sorted({int(e) for p_i, _, _ in grp_samples for e in (p_i.episodes or []) if int(e) > 0})
+                first_p, first_raw, _ = grp_samples[0]
+                pub_d = next((pd for _, _, pd in grp_samples if pd), None)
+                is_pack = any(p_i.is_complete_pack for p_i, _, _ in grp_samples)
+                pack_cnt = max((int(p_i.pack_episode_count or 0) for p_i, _, _ in grp_samples), default=0)
+                text_cands = [first_p.main_title, *(rw for _, rw, _ in grp_samples[:5])]
+                rule_row, created_new = ensure_auto_single_season_offset_rule(
+                    renamer_repo=self.renamer_repo,
+                    tmdb_resolver=self.tmdb_resolver,
+                    tmdb_id=int(tmdb_id),
+                    tmdb_kind=tmdb_kind,
+                    raw_season=sp_s,
+                    raw_episodes=agg_eps,
+                    text_candidates=text_cands,
+                    title_en=first_p.title_en or title_en,
+                    title_cn=first_p.title_cn or title_cn,
+                    main_title=first_p.main_title,
+                    pub_date=pub_d,
+                    source_year=first_p.year or parsed_year,
+                    is_complete_pack=is_pack,
+                    pack_episode_count=pack_cnt,
+                    parsed_media_type=category,
+                    persist=True,
+                )
+                if rule_row and created_new:
+                    auto_offset_rules.append(rule_row)
+
         if self.renamer_service is not None and hasattr(self.renamer_service, "invalidate_cache"):
             self.renamer_service.invalidate_cache()
+
+        def _sync_download_record_offset(dl_rec: dict[str, Any] | None) -> None:
+            if not dl_rec or tmdb_kind != "tv" or self.renamer_repo is None:
+                return
+            cur_s = int(dl_rec.get("season") or 1)
+            cur_eps = [int(e) for e in (dl_rec.get("episodes") or []) if int(e) > 0]
+            if cur_s < 2 or not cur_eps:
+                return
+            enabled_rules = self.renamer_repo.list_rules(enabled_only=True)
+            if not enabled_rules:
+                return
+            cands = [str(dl_rec.get("raw_title") or ""), str(dl_rec.get("title") or "")]
+            mapped_pairs = [
+                map_episode_with_offset_rules(cands, cur_s, ep, enabled_rules, tmdb_id=int(tmdb_id))
+                for ep in cur_eps
+            ]
+            new_s = mapped_pairs[0][0]
+            new_eps = sorted({ep_i for _, ep_i in mapped_pairs})
+            if new_s != cur_s or new_eps != sorted(cur_eps):
+                self.downloads_repo.update(int(dl_rec["id"]), {"season": new_s, "episodes": new_eps})
 
         if is_true_rebind and old_tmdb_id is not None:
             if self.subs_repo is not None:
@@ -281,6 +346,8 @@ class IdentificationService:
                 tmdb_kind,
                 learned.get("title") or "",
             )
+            for rec_after in self.downloads_repo.list_by_tmdb(int(tmdb_id), tmdb_kind):
+                _sync_download_record_offset(rec_after)
             ren_dry_run_rebind = bool(self.settings_repo.get("mode").get("renamer_dry_run", True))
             if rebound_hashes and self.renamer_service is not None and not ren_dry_run_rebind:
                 rebound_set = {h.lower() for h in rebound_hashes if h}
@@ -329,11 +396,13 @@ class IdentificationService:
         for r in resolved_rows:
             if r.get("download_id"):
                 self.downloads_repo.update(int(r["download_id"]), {"tmdb_id": int(tmdb_id), "tmdb_kind": tmdb_kind})
+                _sync_download_record_offset(self.downloads_repo.get(int(r["download_id"])))
             t_hash = (r.get("torrent_hash") or "").strip()
             if t_hash:
                 dl_rec = self.downloads_repo.find_by_hash(t_hash)
                 if dl_rec:
                     self.downloads_repo.update(int(dl_rec["id"]), {"tmdb_id": int(tmdb_id), "tmdb_kind": tmdb_kind})
+                    _sync_download_record_offset(self.downloads_repo.get(int(dl_rec["id"])))
                 if resume_now and not qb_dry_run and r.get("qb_client"):
                     cfg = self.qb_repo.get_client(r["qb_client"])
                     if cfg:
@@ -367,7 +436,14 @@ class IdentificationService:
         if self.qb_manager_service is not None:
             self.qb_manager_service.clear_checked_cache()
 
-        return {"ok": True, **learned, "resolved_count": len(resolved_rows), "resumed": resumed, "dry_run": qb_dry_run}
+        return {
+            "ok": True,
+            **learned,
+            "resolved_count": len(resolved_rows),
+            "resumed": resumed,
+            "dry_run": qb_dry_run,
+            "auto_offset_rules": auto_offset_rules,
+        }
 
     def clear_identification_mapping(self, *, raw_text: str = "", norm_keys: list[str] | None = None) -> dict[str, Any]:
         keys: list[str] = [k.strip() for k in (norm_keys or []) if k and k.strip()]

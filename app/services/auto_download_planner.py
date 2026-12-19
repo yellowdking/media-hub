@@ -45,6 +45,7 @@ from app.domain.target_scope import (
     logical_mount_root,
     measure_target_free_bytes,
 )
+from app.services.auto_offset import ensure_auto_single_season_offset_rule
 from app.services.tmdb_resolver import TmdbResolver
 
 logger = logging.getLogger(__name__)
@@ -805,6 +806,50 @@ class AutoDownloadPlanner:
             )
         return rec
 
+    def _try_auto_offset(
+        self,
+        *,
+        tid: int,
+        tkind: str,
+        parsed: ParsedTorrent,
+        row: dict[str, Any],
+        offset_rules: list[dict[str, Any]],
+        media_cat: str,
+        dry_run: bool,
+    ) -> bool:
+        if tkind != "tv" or tid <= 0 or int(parsed.season or 1) < 2:
+            return False
+        rule_row, created_new = ensure_auto_single_season_offset_rule(
+            renamer_repo=self.renamer_repo,
+            tmdb_resolver=self.tmdb_resolver,
+            tmdb_id=int(tid),
+            tmdb_kind=tkind,
+            raw_season=int(parsed.season or 1),
+            raw_episodes=list(parsed.episodes or []),
+            text_candidates=[parsed.main_title, str(row.get("raw_title") or "")],
+            title_en=parsed.title_en,
+            title_cn=parsed.title_cn,
+            main_title=parsed.main_title,
+            pub_date=row.get("pub_date"),
+            source_year=parsed.year,
+            is_complete_pack=parsed.is_complete_pack,
+            pack_episode_count=parsed.pack_episode_count,
+            parsed_media_type=media_cat,
+            existing_rules=offset_rules if dry_run else None,
+            persist=not dry_run,
+        )
+        if not rule_row:
+            return False
+        rid = rule_row.get("id")
+        if rid is not None:
+            if not any(r.get("id") == rid for r in offset_rules):
+                offset_rules.append(rule_row)
+        else:
+            offset_rules.append(rule_row)
+        if created_new and self.renamer_service is not None and hasattr(self.renamer_service, "invalidate_cache"):
+            self.renamer_service.invalidate_cache()
+        return True
+
     def push_single_release(self, guid_key: str) -> dict[str, Any]:
         row = self.rss_items_repo.get(guid_key)
         if not row:
@@ -851,6 +896,33 @@ class AutoDownloadPlanner:
                 for ep in parsed.episodes
             ]
             push_season = mapped[0][0]
+            if (
+                tid is not None
+                and tkind == "tv"
+                and raw_s >= 2
+                and push_season == raw_s
+                and self._try_auto_offset(
+                    tid=int(tid),
+                    tkind=tkind,
+                    parsed=parsed,
+                    row=row,
+                    offset_rules=offset_rules,
+                    media_cat=category,
+                    dry_run=dry_run,
+                )
+            ):
+                mapped = [
+                    map_and_normalize_episode(
+                        [parsed.main_title, row["raw_title"]],
+                        raw_s,
+                        int(ep),
+                        offset_rules,
+                        tmdb_id=int(tid),
+                        cat_row=cat_row,
+                    )
+                    for ep in parsed.episodes
+                ]
+                push_season = mapped[0][0]
             push_eps = sorted({ep_i for _, ep_i in mapped})
         elif tkind == "movie":
             push_season, push_eps = raw_s, [0]
@@ -863,6 +935,29 @@ class AutoDownloadPlanner:
                 tmdb_id=int(tid) if tid else None,
                 cat_row=cat_row,
             )
+            if (
+                tid is not None
+                and tkind == "tv"
+                and raw_s >= 2
+                and push_season == raw_s
+                and self._try_auto_offset(
+                    tid=int(tid),
+                    tkind=tkind,
+                    parsed=parsed,
+                    row=row,
+                    offset_rules=offset_rules,
+                    media_cat=category,
+                    dry_run=dry_run,
+                )
+            ):
+                push_season, _ = map_and_normalize_episode(
+                    [parsed.main_title, row["raw_title"]],
+                    raw_s,
+                    1,
+                    offset_rules,
+                    tmdb_id=int(tid),
+                    cat_row=cat_row,
+                )
             push_eps = list(range(1, int(parsed.pack_episode_count) + 1)) if parsed.pack_episode_count > 0 else [-1]
         else:
             push_season, push_eps = raw_s, []
@@ -1062,6 +1157,28 @@ class AutoDownloadPlanner:
                                 for ep in raw_pack_eps
                             ]
                             ms = mapped[0][0]
+                            if raw_s >= 2 and ms == raw_s and _season_exceeds_tmdb(raw_s, ms):
+                                if self._try_auto_offset(
+                                    tid=tid,
+                                    tkind=tkind,
+                                    parsed=parsed,
+                                    row=row,
+                                    offset_rules=offset_rules,
+                                    media_cat=str(sub.get("category") or ""),
+                                    dry_run=dry_run,
+                                ):
+                                    mapped = [
+                                        map_and_normalize_episode(
+                                            [parsed.main_title, row["raw_title"]],
+                                            raw_s,
+                                            int(ep),
+                                            offset_rules,
+                                            tmdb_id=tid,
+                                            cat_row=cat_row,
+                                        )
+                                        for ep in raw_pack_eps
+                                    ]
+                                    ms = mapped[0][0]
                             if _season_exceeds_tmdb(raw_s, ms):
                                 continue
                             peps = sorted({e for _, e in mapped})
@@ -1075,6 +1192,24 @@ class AutoDownloadPlanner:
                                 tmdb_id=tid,
                                 cat_row=cat_row,
                             )
+                            if raw_s >= 2 and ms == raw_s and _season_exceeds_tmdb(raw_s, ms):
+                                if self._try_auto_offset(
+                                    tid=tid,
+                                    tkind=tkind,
+                                    parsed=parsed,
+                                    row=row,
+                                    offset_rules=offset_rules,
+                                    media_cat=str(sub.get("category") or ""),
+                                    dry_run=dry_run,
+                                ):
+                                    ms, _ = map_and_normalize_episode(
+                                        [parsed.main_title, row["raw_title"]],
+                                        raw_s,
+                                        1,
+                                        offset_rules,
+                                        tmdb_id=tid,
+                                        cat_row=cat_row,
+                                    )
                             if _season_exceeds_tmdb(raw_s, ms):
                                 continue
                             aired_list = list((cat_row or {}).get("aired_episodes") or [])
@@ -1140,6 +1275,24 @@ class AutoDownloadPlanner:
                             if raw_ep > 0
                             else (raw_s, raw_ep)
                         )
+                        if raw_ep > 0 and raw_s >= 2 and ms == raw_s and _season_exceeds_tmdb(raw_s, ms):
+                            if self._try_auto_offset(
+                                tid=tid,
+                                tkind=tkind,
+                                parsed=parsed,
+                                row=row,
+                                offset_rules=offset_rules,
+                                media_cat=str(sub.get("category") or ""),
+                                dry_run=dry_run,
+                            ):
+                                ms, me = map_and_normalize_episode(
+                                    [parsed.main_title, row["raw_title"]],
+                                    raw_s,
+                                    int(raw_ep),
+                                    offset_rules,
+                                    tmdb_id=tid,
+                                    cat_row=cat_row,
+                                )
                         if _season_exceeds_tmdb(raw_s, ms):
                             continue
                         if only_new_anchor and me > 0 and (ms, me) <= only_new_anchor:
