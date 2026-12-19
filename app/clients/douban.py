@@ -110,14 +110,14 @@ def split_season_from_title(title: str) -> dict[str, Any]:
 
     m_cn = _EXPLICIT_SEASON_CN_RE.match(raw)
     if m_cn:
-        base = m_cn.group("base").strip()
+        base = re.sub(r"[\s:：\-–—·]+$", "", m_cn.group("base")).strip()
         s_num = _parse_cn_or_int(m_cn.group("num"))
         if base and s_num is not None:
             return {"base_title": base, "season": s_num, "alt_base": "", "alt_season": None}
 
     m_en = _EXPLICIT_SEASON_EN_RE.match(raw)
     if m_en:
-        base = m_en.group("base").strip(" :-–—")
+        base = re.sub(r"[\s:：\-–—·]+$", "", m_en.group("base")).strip()
         num_str = m_en.group("en") or m_en.group("snum") or m_en.group("kr") or ""
         if base and num_str.isdigit() and 1 <= int(num_str) <= 99:
             return {"base_title": base, "season": int(num_str), "alt_base": "", "alt_season": None}

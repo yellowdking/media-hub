@@ -38,7 +38,7 @@ from app.services.tmdb_resolver import TmdbResolver
 logger = logging.getLogger(__name__)
 
 MAX_RSS_BACKFILL_PER_SYNC = 4
-MAX_DOUBAN_DETAIL_PER_SYNC = 8
+MAX_DOUBAN_DETAIL_PER_SYNC = 25
 MAX_RESOLVED_CACHE_ENTRIES = 500
 MAX_STATE_ITEMS = 40
 
@@ -662,7 +662,7 @@ class HotlistService:
                     }
                 )
 
-            # Trim resolved cache to most recent entries
+            # Trim resolved cache and persist state before throttled RSS backfill so UI reflects results immediately
             if len(resolved_cache) > MAX_RESOLVED_CACHE_ENTRIES:
                 ordered_keys = sorted(
                     resolved_cache.keys(),
@@ -670,6 +670,19 @@ class HotlistService:
                     reverse=True,
                 )[:MAX_RESOLVED_CACHE_ENTRIES]
                 resolved_cache = {k: resolved_cache[k] for k in ordered_keys}
+
+            now_iso = utc_now_iso()
+            self.last_error = "; ".join(errors)[:240]
+            state_to_save = {
+                "last_synced_at": now_iso,
+                "last_error": self.last_error,
+                "fetched_count": fetched_count,
+                "qualified_count": len(qualified_by_did),
+                "subscribed_count": len(subscribed_ids),
+                "items": summary_items[:MAX_STATE_ITEMS],
+                "resolved": resolved_cache,
+            }
+            self.settings_repo.set("hotlist_state", state_to_save)
 
             # Throttled PT RSS backfill for new active auto_hotlist shows lacking local RSS/Emby/downloads
             rss_backfilled = 0
@@ -720,18 +733,10 @@ class HotlistService:
                     logger.warning("热播榜同步后执行自动下载失败: %s", exc)
                     errors.append(f"自动下载: {exc}")
 
-            self.last_error = "; ".join(errors)[:240]
-            now_iso = utc_now_iso()
-            state_to_save = {
-                "last_synced_at": now_iso,
-                "last_error": self.last_error,
-                "fetched_count": fetched_count,
-                "qualified_count": len(qualified_by_did),
-                "subscribed_count": len(subscribed_ids),
-                "items": summary_items[:MAX_STATE_ITEMS],
-                "resolved": resolved_cache,
-            }
-            self.settings_repo.set("hotlist_state", state_to_save)
+            if errors:
+                self.last_error = "; ".join(errors)[:240]
+                state_to_save["last_error"] = self.last_error
+                self.settings_repo.set("hotlist_state", state_to_save)
 
             logger.info(
                 "豆瓣热播榜同步完成: 抓取 %d 条, 入选 %d 部, 新订 %d 部, 唤醒 %d 部, 补搜 %d 部",

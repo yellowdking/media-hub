@@ -29,6 +29,12 @@ def test_douban_title_season_and_item_parsing() -> None:
         "alt_base": "",
         "alt_season": None,
     }
+    assert split_season_from_title("持械入宋：第一季") == {
+        "base_title": "持械入宋",
+        "season": 1,
+        "alt_base": "",
+        "alt_season": None,
+    }
     assert split_season_from_title("Slow Horses Season 6") == {
         "base_title": "Slow Horses",
         "season": 6,
