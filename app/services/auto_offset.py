@@ -154,7 +154,7 @@ def ensure_auto_single_season_offset_rule(
         "rename_folder": True,
         "use_qb_api_first": True,
         "tmdb_id": tid,
-        "max_source_ep": 0,
+        "max_source_ep": int(inferred.get("max_source_ep") or 0),
     }
     if not persist:
         return rule_data, False
@@ -166,13 +166,14 @@ def ensure_auto_single_season_offset_rule(
             return (existing if existing.get("enabled", True) else None), False
         created = renamer_repo.create_rule(rule_data)
         logger.info(
-            "自动创建单季剧集偏移规则: %s (tmdb=%s, S%02d -> S%02d +%d, pad=%d, reason=%s)",
+            "自动创建单季剧集偏移规则: %s (tmdb=%s, S%02d -> S%02d +%d, pad=%d, max_ep=%d, reason=%s)",
             show_title,
             tid,
             int(inferred["source_season"]),
             int(inferred["target_season"]),
             int(inferred["episode_offset"]),
             int(inferred["episode_pad_width"]),
+            int(rule_data["max_source_ep"]),
             inferred["reason"],
         )
         return created, True

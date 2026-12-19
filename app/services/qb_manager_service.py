@@ -76,6 +76,7 @@ class QbManagerService:
         downloads_repo: DownloadsRepo | None = None,
         renamer_service: Any = None,
         rss_rules_repo: RssRulesRepo | None = None,
+        emby_repo: Any = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.qb_repo = qb_repo
@@ -85,6 +86,7 @@ class QbManagerService:
         self.downloads_repo = downloads_repo
         self.renamer_service = renamer_service
         self.rss_rules_repo = rss_rules_repo
+        self.emby_repo = emby_repo
         self._checked_hashes: set[str] = set()
         self._delete_match_since: dict[tuple[int, str, str], float] = {}
         self._cycle_lock = threading.Lock()
@@ -523,6 +525,22 @@ class QbManagerService:
                 ]
                 if done_hashes:
                     self.downloads_repo.mark_completed_by_hashes(done_hashes)
+            if (
+                not dry_run
+                and self.downloads_repo is not None
+                and hasattr(self.downloads_repo, "reconcile_missing_pushed_for_client")
+            ):
+                live_hashes = {
+                    str(tr_item.hash).strip().lower()
+                    for tr_item in torrents
+                    if tr_item.hash not in deleted_hashes and getattr(tr_item, "hash", "")
+                }
+                emby_by_tmdb = self.emby_repo.get_all_episodes_map()[1] if self.emby_repo is not None else None
+                self.downloads_repo.reconcile_missing_pushed_for_client(
+                    name,
+                    live_hashes,
+                    emby_eps_by_tmdb=emby_by_tmdb,
+                )
 
             if not dry_run and hasattr(self.qb_pool, "list_tags") and hasattr(self.qb_pool, "delete_tags"):
                 used_tags: set[str] = set()

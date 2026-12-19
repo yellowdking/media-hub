@@ -643,6 +643,30 @@ def normalize_tmdb_season_episode(
                     return sk, episode - acc
             acc += c_sk
 
+    if season >= 2 and set(counts) == {1}:
+        c1 = counts[1]
+        f1 = _frontier(1)
+        ceil1 = max(c1, (f1 or 0) + 2)
+        if episode <= ceil1:
+            s1_eps_raw = seasons_meta.get("s1_episodes")
+            if isinstance(s1_eps_raw, list) and s1_eps_raw:
+                segs = extract_s1_hiatus_segments(s1_eps_raw)
+                if len(segs) >= 2:
+                    first_end = int(segs[0]["end_ep"])
+                    max_sub_cour = max((int(s["count"]) for s in segs[1:]), default=0)
+                    if f1 is not None and episode > first_end and abs(episode - f1) <= 2:
+                        return 1, episode
+                    if episode > max(first_end, max_sub_cour):
+                        return 1, episode
+            if (
+                f1 is not None
+                and f1 >= 13
+                and episode >= 13
+                and (episode - 12 * (season - 1)) >= 1
+                and abs(episode - f1) <= 2
+            ):
+                return 1, episode
+
     return season, episode
 
 
@@ -795,7 +819,6 @@ def infer_single_season_offset(
     max_date_diff_days: int = 10,
 ) -> dict[str, Any] | None:
     """Infer reverse S02+ -> S01 offset for single-season TMDB shows via hiatus boundaries + unique anchor."""
-    del show_status  # reserved for future status-aware heuristics
     if int(raw_season or 1) < 2:
         return None
     meta = seasons_meta if isinstance(seasons_meta, dict) else {}
@@ -810,7 +833,8 @@ def infer_single_season_offset(
     if not count_keys or any(k >= 2 for k in count_keys):
         return None
 
-    cand_segs = [seg for seg in extract_s1_hiatus_segments(s1_episodes, min_gap_days=min_gap_days) if seg["offset"] > 0]
+    all_segs = extract_s1_hiatus_segments(s1_episodes, min_gap_days=min_gap_days)
+    cand_segs = [seg for seg in all_segs if seg["offset"] > 0]
     if not cand_segs:
         return None
 
@@ -908,12 +932,24 @@ def infer_single_season_offset(
 
     if matched_seg is None:
         return None
-    max_mapped = max(int(matched_seg["end_ep"]), int(matched_seg["offset"]) + max(clean_eps or [1]))
+    offset = int(matched_seg["offset"])
+    seg_cnt = int(matched_seg["count"])
+    max_s1_ep = max((int(s["end_ep"]) for s in all_segs), default=0)
+    is_ended_show = str(show_status or "").strip().lower() in ("ended", "canceled")
+    is_closed_seg = is_ended_show or (int(matched_seg["end_ep"]) < max_s1_ep)
+    if is_closed_seg:
+        max_src_ep = max(seg_cnt, max(clean_eps, default=0))
+    elif offset >= max(seg_cnt + 12, 36):
+        max_src_ep = offset
+    else:
+        max_src_ep = 0
+    max_mapped = max(int(matched_seg["end_ep"]), offset + max(clean_eps or [1]))
     return {
         "source_season": int(raw_season),
         "target_season": 1,
-        "episode_offset": int(matched_seg["offset"]),
+        "episode_offset": offset,
         "episode_pad_width": 3 if max_mapped >= 100 else 2,
+        "max_source_ep": max_src_ep,
         "reason": reason,
         "segment": matched_seg,
     }
@@ -928,9 +964,24 @@ def map_and_normalize_episode(
     tmdb_id: int | None = None,
     cat_row: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
-    """Apply explicit offset rules first; fall back to TMDB cumulative season normalization if unmapped."""
+    """Apply explicit offset rules first; guard against legacy cumulative double-offset; fall back to TMDB normalization."""
     ms, me = map_episode_with_offset_rules(text_candidates, season, episode, rename_rules, tmdb_id=tmdb_id)
-    if (ms, me) != (season, episode) or me <= 0 or not cat_row:
+    if (ms, me) != (season, episode):
+        if season >= 2 and ms == 1 and me > episode and cat_row:
+            s_meta = cat_row.get("seasons_meta")
+            if isinstance(s_meta, dict):
+                ns_raw, ne_raw = normalize_tmdb_season_episode(
+                    season,
+                    episode,
+                    s_meta,
+                    show_status=str(cat_row.get("status") or ""),
+                )
+                raw_counts = s_meta.get("counts") or {}
+                c1 = int(raw_counts.get("1") or 0) if isinstance(raw_counts, dict) else 0
+                if (ns_raw, ne_raw) == (1, episode) and c1 > 0 and me > c1 + 4:
+                    return 1, episode
+        return ms, me
+    if me <= 0 or not cat_row:
         return ms, me
     return normalize_tmdb_season_episode(
         ms,
@@ -1112,16 +1163,24 @@ def evaluate_episode_action(
         emby_rr = RES_RANK.get(normalize_resolution(emby_res), 0)
         targ_rr = RES_RANK.get(normalize_resolution(targ_res), 4)
         eff_hdr = cand_is_hdr or ("HDR" in (cand_label or "").upper())
-        if cand_rr > emby_rr and emby_rr > 0 and (cand_rr >= targ_rr or cand_match_level == 2):
+        disc_blocked = emby_is_disc and cand_source not in ("BluRay", "REMUX")
+        if not disc_blocked and cand_rr > emby_rr and emby_rr > 0 and (cand_rr >= targ_rr or cand_match_level == 2):
             return "upgrade", f"库内 {emby_res} 升级 {cand_label}"
-        if eff_hdr and (targ_dr in ("HDR", "DV_HDR") or cand_match_level == 2) and cand_match_level >= 1 and not emby_hdr and explicit_sdr:
+        if (
+            not disc_blocked
+            and eff_hdr
+            and (targ_dr in ("HDR", "DV_HDR") or cand_match_level == 2)
+            and cand_match_level >= 1
+            and not emby_hdr
+            and explicit_sdr
+        ):
             return "upgrade", f"库内 SDR 升级 {cand_label}"
         if (
             cand_match_level == 2
             and cand_is_hfr
             and not emby_hfr
             and not emby_is_blind_strm
-            and not (emby_is_disc and cand_source not in ("BluRay", "REMUX"))
+            and not disc_blocked
         ):
             return "upgrade", f"库内低帧率升级 {cand_label}"
         if cand_match_level == 2 and cand_source == "REMUX" and "remux" not in emby_path_low:

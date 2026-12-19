@@ -1121,6 +1121,67 @@ class AutoDownloadPlanner:
                     n_seasons2 = int((cat_row or {}).get("number_of_seasons") or 0)
                     return n_seasons2 >= 1 and mapped_s_chk > n_seasons2
 
+                def _episode_exceeds_tmdb(
+                    mapped_s_chk: int,
+                    mapped_ep_chk: int,
+                    cand_ml_chk: int,
+                    *,
+                    s_tid: int = tid,
+                    s_tkind: str = tkind,
+                    s_cat: str = str(sub.get("category") or ""),
+                    s_sub: dict[str, Any] = sub,
+                    s_emby_eps: dict[tuple[int, int], Any] = emby_eps,
+                ) -> bool:
+                    nonlocal cat_row, tmdb_refreshed_seasons
+                    if s_tkind != "tv" or mapped_ep_chk <= 0 or not cat_row:
+                        return False
+
+                    def _eval_ep_exceeds(cr: dict[str, Any] | None) -> bool:
+                        s_meta = (cr or {}).get("seasons_meta") or {}
+                        if not isinstance(s_meta, dict):
+                            return False
+                        counts = s_meta.get("counts") or {}
+                        s_cnt = int(counts.get(str(mapped_s_chk)) or 0) if isinstance(counts, dict) else 0
+                        if s_cnt <= 0:
+                            return False
+                        f_ep = 0
+                        for fk in ("last_aired", "next_aired"):
+                            f_info = s_meta.get(fk)
+                            if isinstance(f_info, dict) and int(f_info.get("season") or 0) == mapped_s_chk:
+                                f_ep = max(f_ep, int(f_info.get("episode") or 0))
+                        max_emby = max((e for (s, e) in s_emby_eps if s == mapped_s_chk and e > 0), default=0)
+                        base_ceil = max(s_cnt, f_ep, max_emby)
+                        is_ended_show = bool((cr or {}).get("is_ended")) or str(
+                            (cr or {}).get("status") or ""
+                        ).strip().lower() in ("ended", "canceled")
+                        is_prior_season = int((cr or {}).get("number_of_seasons") or 0) > mapped_s_chk
+                        is_plat_fallback = (
+                            bool(str(s_sub.get("target_platform") or "").strip())
+                            and cand_ml_chk == 1
+                            and f_ep > 0
+                            and s_cnt >= f_ep
+                        )
+                        margin = 0 if (is_ended_show or is_prior_season or is_plat_fallback) else 10
+                        return mapped_ep_chk > base_ceil + margin
+
+                    if not _eval_ep_exceeds(cat_row):
+                        return False
+                    if not _is_catalog_fresh(cat_row) and not tmdb_refreshed_seasons:
+                        tmdb_refreshed_seasons = True
+                        tmdb_cli = self.tmdb_resolver.get_tmdb_client()
+                        if tmdb_cli is not None:
+                            try:
+                                cat_row = self.tmdb_resolver._fetch_and_store_catalog(
+                                    tmdb=tmdb_cli,
+                                    tmdb_id=s_tid,
+                                    tmdb_kind=s_tkind,
+                                    parsed_media_type=s_cat,
+                                )
+                            except Exception:
+                                pass
+                        return _eval_ep_exceeds(cat_row)
+                    return True
+
                 now_mono = time.monotonic()
                 ep_buckets: dict[tuple[int, int, str], list[tuple[int, dict[str, Any], ParsedTorrent, SpecProfile]]] = {}
                 pack_buckets: dict[int, list[tuple[int, dict[str, Any], ParsedTorrent, SpecProfile, list[int], bool, float]]] = {}
@@ -1182,6 +1243,8 @@ class AutoDownloadPlanner:
                             if _season_exceeds_tmdb(raw_s, ms):
                                 continue
                             peps = sorted({e for _, e in mapped})
+                            if peps and _episode_exceeds_tmdb(ms, max(peps), ml):
+                                continue
                             pack_buckets.setdefault(ms, []).append((ml, row, parsed, sp, peps, True, parsed.per_episode_gb))
                         else:
                             ms, _ = map_and_normalize_episode(
@@ -1293,7 +1356,7 @@ class AutoDownloadPlanner:
                                     tmdb_id=tid,
                                     cat_row=cat_row,
                                 )
-                        if _season_exceeds_tmdb(raw_s, ms):
+                        if _season_exceeds_tmdb(raw_s, ms) or _episode_exceeds_tmdb(ms, me, ml):
                             continue
                         if only_new_anchor and me > 0 and (ms, me) <= only_new_anchor:
                             continue

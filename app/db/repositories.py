@@ -1348,6 +1348,62 @@ class DownloadsRepo:
                 updated += max(cur.rowcount, 0)
         return updated
 
+    def reconcile_missing_pushed_for_client(
+        self,
+        qb_client: str,
+        live_hashes: set[str],
+        *,
+        min_age_seconds: float = 600.0,
+        emby_eps_by_tmdb: dict[int, dict[tuple[int, int], Any]] | None = None,
+    ) -> int:
+        cname = (qb_client or "").strip()
+        if not cname:
+            return 0
+        now_dt = datetime.now(timezone.utc)
+        now_iso = utc_now_iso()
+        norm_live = {str(h or "").strip().lower() for h in live_hashes if str(h or "").strip()}
+        updated = 0
+        with self.db.transaction() as conn:
+            rows = _rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM download_records WHERE status = 'pushed' AND qb_client = ?",
+                    (cname,),
+                ).fetchall()
+            )
+            for row in rows:
+                t_hash = str(row.get("torrent_hash") or "").strip().lower()
+                if t_hash and t_hash in norm_live:
+                    continue
+                ref_ts = str(row.get("updated_at") or row.get("created_at") or "").strip()
+                if ref_ts:
+                    try:
+                        ref_dt = datetime.fromisoformat(ref_ts.replace("Z", "+00:00"))
+                        if ref_dt.tzinfo is None:
+                            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+                        if (now_dt - ref_dt).total_seconds() < min_age_seconds:
+                            continue
+                    except ValueError:
+                        pass
+                self._hydrate(row)
+                tid = row.get("tmdb_id")
+                tkind = str(row.get("tmdb_kind") or "tv")
+                season = int(row.get("season") or 1)
+                pos_eps = [int(e) for e in (row.get("episodes") or []) if int(e) > 0]
+                in_emby_all = bool(
+                    emby_eps_by_tmdb is not None
+                    and tid is not None
+                    and tkind == "tv"
+                    and pos_eps
+                    and all((season, ep) in emby_eps_by_tmdb.get(int(tid), {}) for ep in pos_eps)
+                )
+                new_status = "completed" if in_emby_all else "cleaned"
+                conn.execute(
+                    "UPDATE download_records SET status = ?, cleanup_status = 'cleaned', updated_at = ? WHERE id = ?",
+                    (new_status, now_iso, int(row["id"])),
+                )
+                updated += 1
+        return updated
+
     def list_by_tmdb(self, tmdb_id: int, tmdb_kind: str = "tv") -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             rows = _rows_to_dicts(

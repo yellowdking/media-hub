@@ -475,7 +475,7 @@ class RenamerService:
             if plan_qb_torrent_renames(rel_files, offset_rules=[er], tmdb_id=None)
         ]
 
-        if not applied_rule_ids and resolved_tid and self.tmdb_resolver is not None:
+        if resolved_tid and self.tmdb_resolver is not None:
             cat_row = None
             auto_offsets: dict[int, tuple[int, int]] = {}
             season_eps: dict[int, list[int]] = {}
@@ -483,7 +483,10 @@ class RenamerService:
             for rf in rel_files:
                 if Path(rf).suffix.lower() not in VIDEO_EXTS:
                     continue
-                fp = parse_torrent_title(self._strip_tmdb_tag(Path(rf).name))
+                rf_base = Path(rf).name
+                if any(compute_new_filename(rf_base, er) is not None for er in eff_rules):
+                    continue
+                fp = parse_torrent_title(self._strip_tmdb_tag(rf_base))
                 if not fp.episodes:
                     continue
                 raw_fs = int(fp.season or 1)
@@ -503,6 +506,13 @@ class RenamerService:
                         if (ns, ne) != (raw_fs, raw_fe) and raw_fs not in auto_offsets:
                             auto_offsets[raw_fs] = (ns, ne - raw_fe)
             for s_src, (s_dst, ep_off) in auto_offsets.items():
+                year_src = ""
+                year_dst = ""
+                for er in eff_rules:
+                    if er.mode == "offset" and er.source_season == s_src and er.source_year and er.target_year:
+                        year_src = er.source_year
+                        year_dst = er.target_year
+                        break
                 eff_rules.append(
                     RenameRuleConfig(
                         id=None,
@@ -514,59 +524,63 @@ class RenamerService:
                         target_season=s_dst,
                         episode_offset=ep_off,
                         episode_pad_width=2,
+                        source_year=year_src,
+                        target_year=year_dst,
+                        apply_scope="file" if applied_rule_ids else "both",
                     )
                 )
-            for raw_fs, eps_for_s in season_eps.items():
-                if raw_fs < 2 or raw_fs in auto_offsets or not eps_for_s:
-                    continue
-                if cat_row is None:
-                    cat_row = self.tmdb_resolver.ensure_seasons_meta(int(resolved_tid), "tv")
-                if not cat_row or int(cat_row.get("number_of_seasons") or 0) != 1:
-                    continue
-                sample_fp = season_sample[raw_fs]
-                pub_date: Any = None
-                rss_pool = all_rss if all_rss is not None else (
-                    self.rss_items_repo.list(limit=800) if self.rss_items_repo else []
-                )
-                clean_t_key = norm_title(self._strip_tmdb_tag(t_name))
-                for rss_row in rss_pool or []:
-                    r_raw = str(rss_row.get("raw_title") or "")
-                    if not r_raw:
+            if not applied_rule_ids:
+                for raw_fs, eps_for_s in season_eps.items():
+                    if raw_fs < 2 or raw_fs in auto_offsets or not eps_for_s:
                         continue
-                    r_tid = rss_row.get("tmdb_id")
-                    if (r_tid and int(r_tid) == int(resolved_tid)) or (
-                        clean_t_key and norm_title(r_raw) == clean_t_key
-                    ):
-                        rp = parse_torrent_title(r_raw)
-                        if int(rp.season or 1) == raw_fs and (set(rp.episodes or []) & set(eps_for_s)):
-                            pub_date = rss_row.get("pub_date")
-                            if pub_date:
-                                break
-                if not pub_date:
-                    pub_date = getattr(torrent, "added_on", None)
-                uniq_eps = sorted(set(eps_for_s))
-                rule_row, _ = ensure_auto_single_season_offset_rule(
-                    renamer_repo=self.renamer_repo,
-                    tmdb_resolver=self.tmdb_resolver,
-                    tmdb_id=int(resolved_tid),
-                    tmdb_kind="tv",
-                    raw_season=raw_fs,
-                    raw_episodes=uniq_eps,
-                    text_candidates=match_refs,
-                    title_en=sample_fp.title_en,
-                    title_cn=sample_fp.title_cn,
-                    main_title=sample_fp.main_title,
-                    pub_date=pub_date,
-                    source_year=sample_fp.year,
-                    is_complete_pack=(len(uniq_eps) >= 2),
-                    pack_episode_count=len(uniq_eps),
-                    persist=persist_auto_rules,
-                )
-                if rule_row:
-                    cfg_rule = replace(self._row_to_config(rule_row), match_pattern="")
-                    eff_rules.append(cfg_rule)
-                    if rule_row.get("id") is not None:
-                        applied_rule_ids.append(int(rule_row["id"]))
+                    if cat_row is None:
+                        cat_row = self.tmdb_resolver.ensure_seasons_meta(int(resolved_tid), "tv")
+                    if not cat_row or int(cat_row.get("number_of_seasons") or 0) != 1:
+                        continue
+                    sample_fp = season_sample[raw_fs]
+                    pub_date: Any = None
+                    rss_pool = all_rss if all_rss is not None else (
+                        self.rss_items_repo.list(limit=800) if self.rss_items_repo else []
+                    )
+                    clean_t_key = norm_title(self._strip_tmdb_tag(t_name))
+                    for rss_row in rss_pool or []:
+                        r_raw = str(rss_row.get("raw_title") or "")
+                        if not r_raw:
+                            continue
+                        r_tid = rss_row.get("tmdb_id")
+                        if (r_tid and int(r_tid) == int(resolved_tid)) or (
+                            clean_t_key and norm_title(r_raw) == clean_t_key
+                        ):
+                            rp = parse_torrent_title(r_raw)
+                            if int(rp.season or 1) == raw_fs and (set(rp.episodes or []) & set(eps_for_s)):
+                                pub_date = rss_row.get("pub_date")
+                                if pub_date:
+                                    break
+                    if not pub_date:
+                        pub_date = getattr(torrent, "added_on", None)
+                    uniq_eps = sorted(set(eps_for_s))
+                    rule_row, _ = ensure_auto_single_season_offset_rule(
+                        renamer_repo=self.renamer_repo,
+                        tmdb_resolver=self.tmdb_resolver,
+                        tmdb_id=int(resolved_tid),
+                        tmdb_kind="tv",
+                        raw_season=raw_fs,
+                        raw_episodes=uniq_eps,
+                        text_candidates=match_refs,
+                        title_en=sample_fp.title_en,
+                        title_cn=sample_fp.title_cn,
+                        main_title=sample_fp.main_title,
+                        pub_date=pub_date,
+                        source_year=sample_fp.year,
+                        is_complete_pack=(len(uniq_eps) >= 2),
+                        pack_episode_count=len(uniq_eps),
+                        persist=persist_auto_rules,
+                    )
+                    if rule_row:
+                        cfg_rule = replace(self._row_to_config(rule_row), match_pattern="")
+                        eff_rules.append(cfg_rule)
+                        if rule_row.get("id") is not None:
+                            applied_rule_ids.append(int(rule_row["id"]))
 
         planned = plan_qb_torrent_renames(
             rel_files,
