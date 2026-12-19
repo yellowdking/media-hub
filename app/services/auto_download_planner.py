@@ -376,6 +376,7 @@ class AutoDownloadPlanner:
         *,
         old_records: list[dict[str, Any]],
         qb_torrents_cache: dict[str, dict[str, Any]],
+        only_if_paused_zero: bool = False,
     ) -> None:
         seen_old: set[int] = set()
         for orec in old_records:
@@ -408,14 +409,14 @@ class AutoDownloadPlanner:
                             deleted_now = True
                         except Exception as exc:
                             logger.warning("立即清理 0%% 暂停旧种失败 (%s): %s", old_hash, exc)
-                    elif st not in _PAUSED_DL_STATES and 0.0 < prog < 0.85:
+                    elif not only_if_paused_zero and st not in _PAUSED_DL_STATES and 0.0 < prog < 0.85:
                         pause_fn = getattr(self.qb_pool, "pause_torrent", None)
                         if callable(pause_fn):
                             try:
                                 pause_fn(old_cfg, old_hash)
                             except Exception as exc:
                                 logger.debug("暂停被洗版下载中旧种失败 (%s): %s", old_hash, exc)
-            if not deleted_now:
+            if not deleted_now and not only_if_paused_zero:
                 self.downloads_repo.update(oid, {"cleanup_status": "waiting_new_complete"})
 
     def _apply_pack_selective_priority(
@@ -588,6 +589,7 @@ class AutoDownloadPlanner:
         is_upgrade: bool = False,
         old_rec: dict[str, Any] | None = None,
         extra_superseded: list[dict[str, Any]] | None = None,
+        redundant_paused_recs: list[dict[str, Any]] | None = None,
         media_category: str = "",
         dry_run: bool,
         wanted_eps: list[int] | None = None,
@@ -774,6 +776,16 @@ class AutoDownloadPlanner:
                 old_records=safe_superseded,
                 qb_torrents_cache={},
             )
+        safe_redundant = [
+            o for o in (redundant_paused_recs or [])
+            if _can_supersede_record(o, season, episodes)
+        ]
+        if not dry_run and safe_redundant:
+            self._delete_old_if_paused_zero(
+                old_records=safe_redundant,
+                qb_torrents_cache={},
+                only_if_paused_zero=True,
+            )
 
         if not dry_run and uncertain:
             nk = norm_title(title) or torrent_hash or row["raw_title"][:40]
@@ -913,6 +925,7 @@ class AutoDownloadPlanner:
                     is_upgrade: bool,
                     old_rec: dict[str, Any] | None,
                     extra_old_recs: list[dict[str, Any]] | None = None,
+                    redundant_paused_recs: list[dict[str, Any]] | None = None,
                     wanted_eps: list[int] | None = None,
                     show_tid: int = tid,
                     show_tkind: str = tkind,
@@ -935,6 +948,7 @@ class AutoDownloadPlanner:
                             is_upgrade=is_upgrade,
                             old_rec=old_rec if is_upgrade else None,
                             extra_superseded=extra_old_recs if is_upgrade else None,
+                            redundant_paused_recs=redundant_paused_recs,
                             media_category=show_cat,
                             dry_run=dry_run,
                             wanted_eps=wanted_eps,
@@ -1418,7 +1432,9 @@ class AutoDownloadPlanner:
                         ep_arg = [0] if tkind == "movie" else []
 
                     all_old_recs: list[dict[str, Any]] = []
+                    redundant_paused_recs: list[dict[str, Any]] = []
                     seen_old_ids: set[int] = set()
+                    seen_redundant_ids: set[int] = set()
                     if action == "upgrade" and dl_rec is not None and dl_rec.get("id"):
                         all_old_recs.append(dl_rec)
                         seen_old_ids.add(int(dl_rec["id"]))
@@ -1461,6 +1477,20 @@ class AutoDownloadPlanner:
                         if sib_act == "upgrade":
                             all_old_recs.append(sib_dl)
                             seen_old_ids.add(sid_int)
+                        elif (
+                            sib_act == "in_qb"
+                            and len(ep_arg) >= 2
+                            and len(sib_dl.get("episodes") or []) < len(ep_arg)
+                            and sib_qb is not None
+                            and str(sib_qb.get("state") or "") in _PAUSED_DL_STATES
+                            and float(sib_qb.get("progress") or 0.0) <= 0.001
+                            and best_ml >= int(sib_dl.get("match_level") or 0)
+                            and (best_sp.tier, int(best_sp.is_hfr))
+                            >= (int(sib_dl.get("quality_tier") or 0), int(bool(sib_dl.get("is_hfr"))))
+                            and sid_int not in seen_redundant_ids
+                        ):
+                            redundant_paused_recs.append(sib_dl)
+                            seen_redundant_ids.add(sid_int)
 
                     if _try_push(
                         best_row,
@@ -1472,6 +1502,7 @@ class AutoDownloadPlanner:
                         is_upgrade=(action == "upgrade") or bool(all_old_recs),
                         old_rec=all_old_recs[0] if all_old_recs else None,
                         extra_old_recs=all_old_recs[1:] if len(all_old_recs) > 1 else None,
+                        redundant_paused_recs=redundant_paused_recs or None,
                     ):
                         for ms_i, me_i in mapped_all:
                             covered_episodes.add((ms_i, me_i, ep_part))

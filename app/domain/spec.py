@@ -770,6 +770,29 @@ def evaluate_episode_action(
             cand_source=cand_source,
             cur_source=str(qb_entry.get("source") or _infer_source_from_text(str(qb_entry.get("name") or ""))),
         ):
+            if dl_rec is not None:
+                dt = int(dl_rec.get("quality_tier") or 0)
+                ds = int(dl_rec.get("quality_score") or 0)
+                dgb = float(dl_rec.get("per_episode_gb") or 0.0)
+                d_ml = int(dl_rec.get("match_level") or 1)
+                dlabel = dl_rec.get("resolution") or "已推送"
+                if not _is_meaningful_upgrade(
+                    cand_match_level=cand_match_level,
+                    cand_tier=cand_tier,
+                    cand_score=cand_score,
+                    cand_gb=cand_gb,
+                    cur_match_level=d_ml,
+                    cur_tier=dt,
+                    cur_score=ds,
+                    cur_gb=dgb,
+                    allow_same_tier_wash=_allow_same_tier(d_ml),
+                    allow_score_only_wash=_allow_score_only(d_ml),
+                    cand_is_hfr=cand_is_hfr,
+                    cur_is_hfr=bool(dl_rec.get("is_hfr")),
+                    cand_source=cand_source,
+                    cur_source=str(dl_rec.get("source") or _infer_source_from_text(str(dl_rec.get("raw_title") or ""))),
+                ):
+                    return "in_qb", f"已推送 ({dlabel})"
             return "upgrade", f"qBittorrent 已有 {qlabel}，升级 {cand_label}"
         prog = float(qb_entry.get("progress") or 0.0)
         client = qb_entry.get("client_name") or "qBittorrent"

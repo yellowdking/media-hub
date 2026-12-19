@@ -64,7 +64,8 @@ _EP_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 _CN_SE_RE = re.compile(r"第\s*(\d{1,2})\s*季\s*第\s*(\d{1,8})(?:\s*[-~至到]\s*第?\s*(\d{1,8}))?\s*[集期话]")
-_CN_EP_RE = re.compile(r"第\s*(\d{1,8})(?:\s*[-~至到]\s*第?\s*(\d{1,8}))?\s*[集期话]")
+_CN_EP_RE = re.compile(r"第\s*(\d{1,8})(?:\s*[-~至到]\s*第?\s*(\d{1,8}))?\s*([集期话])")
+_CN_QI_SEASON_RE = re.compile(r"第\s*(\d{1,2})\s*期")
 _VAR_DATE_EP_RE = re.compile(r"(?<![A-Za-z0-9])(20\d{6})(?![A-Za-z0-9])")
 _ANIME_DASH_EP_RE = re.compile(
     r"(?:^|\s)[-\u2013\u2014]\s*(\d{1,3})(?:v\d)?(?:\s*[-~]\s*(\d{1,3})(?:v\d)?)?(?=\s*(?:[\[\(【（]|4320|1080|2160|720|8K|4K|WEB|BDRip|HEVC|AVC|H\.?26[45]|x26[45]|$))",
@@ -349,8 +350,14 @@ def _extract_season_episodes(
         end = int(cn_se.group(3)) if cn_se.group(3) else None
         return season, _expand_range(start, end), episode_part
 
-    cn_ep = _CN_EP_RE.search(subtitle)
-    if cn_ep:
+    for cn_ep in _CN_EP_RE.finditer(subtitle):
+        unit = cn_ep.group(3)
+        if unit == "期" and (
+            media_type in ("anime", "donghua")
+            or _COMPLETE_RE.search(main_title)
+            or re.search(r"全\s*\d+\s*集", subtitle)
+        ):
+            continue
         start = int(cn_ep.group(1))
         end = int(cn_ep.group(2)) if cn_ep.group(2) else None
         if season is None:
@@ -359,7 +366,13 @@ def _extract_season_episodes(
                 season = int(cn_s.group(1))
             else:
                 cn_ns = _CN_NUM_SEASON_RE.search(subtitle)
-                season = (_cn_num_to_int(cn_ns.group(1)) if cn_ns else None) or 1
+                if cn_ns:
+                    season = _cn_num_to_int(cn_ns.group(1)) or 1
+                elif media_type in ("anime", "donghua"):
+                    cn_qi = _CN_QI_SEASON_RE.search(subtitle)
+                    season = int(cn_qi.group(1)) if cn_qi else 1
+                else:
+                    season = 1
         return season, _expand_range(start, end), episode_part
 
     if media_type == "variety" or "期" in subtitle:
@@ -382,6 +395,10 @@ def _extract_season_episodes(
             cn_ns = _CN_NUM_SEASON_RE.search(subtitle)
             if cn_ns:
                 season = _cn_num_to_int(cn_ns.group(1))
+            elif media_type in ("anime", "donghua"):
+                cn_qi = _CN_QI_SEASON_RE.search(subtitle)
+                if cn_qi:
+                    season = int(cn_qi.group(1))
 
     return season, episodes, episode_part
 
