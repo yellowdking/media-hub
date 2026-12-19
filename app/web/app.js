@@ -63,6 +63,7 @@ const JOB_NAMES = {
   renamer: "自动重命名",
   cd2_cleanup: "网盘清理",
   upgrade_cleanup: "旧种清理",
+  hotlist_sync: "热播榜同步",
 };
 
 function esc(v) {
@@ -281,6 +282,7 @@ async function renderHomeWall(refreshQb = false) {
   _lastWallData = data;
   updateModePill(data.mode);
   renderTopModeBar("auto_download_dry_run", "自动下载", data.mode, `
+    <button class="btn" onclick="openHotlistDrawer()">热播榜</button>
     <button class="btn" onclick="openChasePolicyDrawer()">追更规则</button>
     <button class="btn" onclick="openManualSubDrawer()">+ 手动订阅</button>
     <button class="btn" onclick="renderHomeWall(true)">刷新</button>
@@ -351,6 +353,7 @@ async function renderFollowingView(refreshQb = false) {
   const data = await api(`/api/wall/following?state=${followState}&category=${followCat}&search=${encodeURIComponent(followSearch)}&refresh_qb=${refreshQb}`);
   updateModePill(data.mode);
   renderTopModeBar("auto_download_dry_run", "自动下载", data.mode, `
+    <button class="btn" onclick="openHotlistDrawer()">热播榜</button>
     <button class="btn" onclick="openChasePolicyDrawer()">追更规则</button>
     <button class="btn" onclick="openManualSubDrawer()">+ 手动订阅</button>
     <button class="btn" onclick="renderFollowingView(true)">刷新</button>
@@ -463,11 +466,109 @@ async function openChasePolicyDrawer() {
       <div class="pill-group" id="cpAnExclPills">${mkPills("cpAnExclPills", anExcl)}</div>
     </div>
     <div class="switch-row"><span>仅排除纯 DV</span>${switchHtml('id="cpPureDv"', hasPureDv, 'onchange="onChasePureDvChange(this)"')}</div>
+    <div class="switch-row"><span>剧集首集自动追更</span>${switchHtml('id="cpAutoEp1"', pol.auto_ep1_tv_donghua === true)}</div>
+    <div class="switch-row"><span>番剧自动追更</span>${switchHtml('id="cpAutoAnime"', pol.auto_anime !== false)}</div>
     <div class="switch-row"><span>番剧 CR 优先</span>${switchHtml('id="cpAnCr"', pol.anime_require_cr !== false)}</div>
     <div class="switch-row"><span>低规格兜底</span>${switchHtml('id="cpSdrFb"', pol.sdr_fallback !== false)}</div>
     <div class="switch-row" style="margin-bottom:12px"><span>同步已订阅</span>${switchHtml('id="cpApplyAuto"', false)}</div>
     <button class="btn btn-primary" onclick="saveChasePolicyDrawer()">保存</button>
   `);
+}
+
+function _renderHotlistItemsHtml(st) {
+  const actMap = {
+    subscribed: ["新订", "tag-ok"],
+    revived: ["续追", "tag-ok"],
+    existing: ["追更中", ""],
+    ignored: ["已忽略", ""],
+    paused: ["已暂停", ""],
+    unmatched: ["未匹配", "tag-warn"],
+  };
+  const lastTxt = st?.last_synced_at ? st.last_synced_at.replace("T", " ").slice(5, 16) : "";
+  const errHtml = st?.last_error ? `<div class="tag tag-warn" style="margin-bottom:8px">${esc(st.last_error)}</div>` : "";
+  const summaryHtml = lastTxt
+    ? `<div class="muted" style="font-size:12px;margin:12px 0 8px">${esc(lastTxt)} · 入选 ${st.qualified_count || 0} · 新订 ${st.subscribed_count || 0}</div>`
+    : "";
+  const rows = (st?.items || []).map((it) => {
+    const [lbl, cls] = actMap[it.action] || [it.action || "", ""];
+    const scoreTxt = it.rating > 0 ? Number(it.rating).toFixed(1) : "未开分";
+    const clickAttr = it.tmdb_id ? `style="cursor:pointer;margin-bottom:6px" onclick="openMediaDetail(${Number(it.tmdb_id)}, 'tv')"` : `style="margin-bottom:6px"`;
+    return `
+      <div class="spec-card" ${clickAttr}>
+        <div>
+          <strong style="font-size:13px">${esc(it.title)}</strong>
+          <div class="muted" style="font-size:11px">${esc(it.list_label || "")} #${it.rank || 0} · ${esc(scoreTxt)}</div>
+        </div>
+        <span class="tag ${cls}">${esc(lbl)}</span>
+      </div>
+    `;
+  }).join("");
+  return `${errHtml}${summaryHtml}${rows}`;
+}
+
+async function openHotlistDrawer() {
+  const data = await api("/api/wall/hotlist");
+  const cfg = data.config || {};
+  const activeSet = new Set(cfg.lists || []);
+  const pillsHtml = (data.available_lists || []).map(
+    (x) => `<span class="pill ${activeSet.has(x.id) ? "active" : ""}" data-hl="${esc(x.id)}" onclick="this.classList.toggle('active')">${esc(x.label)}</span>`
+  ).join("");
+  openDrawer("热播榜", `
+    <div class="switch-row" style="margin-bottom:10px"><span>启用</span>${switchHtml('id="hlEnabled"', cfg.enabled !== false)}</div>
+    <div class="field" style="margin-bottom:10px">
+      <span class="field-lbl">榜单</span>
+      <div class="pill-group" id="hlListPills">${pillsHtml}</div>
+    </div>
+    <div class="grid-2" style="margin-bottom:8px">
+      <label class="field" style="margin:0"><span class="field-lbl">每榜前 N 名</span><input type="number" id="hlTopN" min="1" max="50" value="${cfg.top_n ?? 20}" /></label>
+      <label class="field" style="margin:0"><span class="field-lbl">最低评分</span><input type="number" id="hlMinRating" min="0" max="9.5" step="0.1" value="${cfg.min_rating ?? 6.5}" /></label>
+    </div>
+    <div class="grid-2" style="margin-bottom:10px">
+      <label class="field" style="margin:0"><span class="field-lbl">未开分前 N 名</span><input type="number" id="hlUnratedTopN" min="0" max="50" value="${cfg.unrated_top_n ?? 5}" /></label>
+      <label class="field" style="margin:0"><span class="field-lbl">同步间隔(小时)</span><input type="number" id="hlIntervalHours" min="1" max="24" value="${cfg.interval_hours ?? 6}" /></label>
+    </div>
+    <div class="switch-row" style="margin-bottom:12px"><span>新订自动搜种</span>${switchHtml('id="hlSearchRss"', cfg.search_rss_on_subscribe !== false)}</div>
+    <div class="row" style="gap:8px">
+      <button class="btn btn-primary" onclick="saveHotlistDrawer()">保存</button>
+      <button class="btn" id="hlSyncBtn" onclick="syncHotlistNow()">立即同步</button>
+    </div>
+    <div id="hlStateWrap">${_renderHotlistItemsHtml(data.state)}</div>
+  `);
+}
+
+function _collectHotlistPayload() {
+  return {
+    enabled: document.getElementById("hlEnabled")?.checked ?? true,
+    lists: [...document.querySelectorAll("#hlListPills .pill.active")].map((el) => el.dataset.hl).filter(Boolean),
+    top_n: Math.max(1, Math.min(50, Number(document.getElementById("hlTopN")?.value || 20))),
+    min_rating: Math.max(0, Math.min(9.5, Number(document.getElementById("hlMinRating")?.value || 6.5))),
+    unrated_top_n: Math.max(0, Math.min(50, Number(document.getElementById("hlUnratedTopN")?.value ?? 5))),
+    interval_hours: Math.max(1, Math.min(24, Number(document.getElementById("hlIntervalHours")?.value || 6))),
+    search_rss_on_subscribe: document.getElementById("hlSearchRss")?.checked ?? true,
+  };
+}
+
+async function saveHotlistDrawer() {
+  await api("/api/wall/hotlist", { method: "PUT", body: JSON.stringify(_collectHotlistPayload()) });
+  toast("已保存");
+  refreshHealthDot();
+}
+
+async function syncHotlistNow() {
+  const btn = document.getElementById("hlSyncBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "同步中..."; }
+  try {
+    await api("/api/wall/hotlist", { method: "PUT", body: JSON.stringify(_collectHotlistPayload()) });
+    const res = await api("/api/wall/hotlist/sync", { method: "POST" });
+    const wrap = document.getElementById("hlStateWrap");
+    if (wrap && res.state) wrap.innerHTML = _renderHotlistItemsHtml(res.state);
+    toast(`入选 ${res.qualified_count || 0} 部 · 新订 ${res.subscribed_count || 0} 部`);
+    renderCurrentView();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "立即同步"; }
+  }
 }
 
 function toggleChaseExclPill(el) {
@@ -505,6 +606,8 @@ async function saveChasePolicyDrawer() {
       anime_min_tag: document.getElementById("cpAnTag").value,
       anime_exclude_tags: anTags,
       anime_require_cr: document.getElementById("cpAnCr").checked,
+      auto_ep1_tv_donghua: document.getElementById("cpAutoEp1").checked,
+      auto_anime: document.getElementById("cpAutoAnime").checked,
       sdr_fallback: document.getElementById("cpSdrFb").checked,
       apply_to_auto_subs: document.getElementById("cpApplyAuto").checked,
     }),

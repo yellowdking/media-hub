@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -39,7 +40,19 @@ class ChasePolicyReq(BaseModel):
     anime_min_tag: str = "SDR"
     anime_exclude_tags: list[str] = ["DV"]
     anime_require_cr: bool = True
+    auto_ep1_tv_donghua: bool | None = None
+    auto_anime: bool | None = None
     apply_to_auto_subs: bool = False
+
+
+class HotlistConfigReq(BaseModel):
+    enabled: bool = True
+    lists: list[str] = []
+    top_n: int = 20
+    min_rating: float = 6.5
+    unrated_top_n: int = 5
+    interval_hours: int = 6
+    search_rss_on_subscribe: bool = True
 
 
 class DownloadReleaseReq(BaseModel):
@@ -208,7 +221,13 @@ def get_chase_policy(request: Request) -> dict[str, Any]:
 @router.put("/chase-policy")
 def update_chase_policy(payload: ChasePolicyReq, request: Request) -> dict[str, Any]:
     c = request.app.state.container
-    pol = normalize_chase_policy(payload.model_dump())
+    existing = normalize_chase_policy(c.settings_repo.get("chase_policy"))
+    raw = payload.model_dump()
+    if raw.get("auto_ep1_tv_donghua") is None:
+        raw["auto_ep1_tv_donghua"] = existing["auto_ep1_tv_donghua"]
+    if raw.get("auto_anime") is None:
+        raw["auto_anime"] = existing["auto_anime"]
+    pol = normalize_chase_policy(raw)
     c.settings_repo.set("chase_policy", pol)
     updated_subs = 0
     if payload.apply_to_auto_subs:
@@ -234,7 +253,7 @@ def update_chase_policy(payload: ChasePolicyReq, request: Request) -> dict[str, 
                         "allow_dv": an_f["allow_dv"],
                     }
                 )
-            elif cat in ("tv", "donghua"):
+            elif cat in ("tv", "donghua", "variety", "doc"):
                 dr_part = "HDR:60FPS" if tv_f["target_hfr"] else tv_f["target_dr"]
                 c.subs_repo.upsert(
                     {
@@ -254,6 +273,22 @@ def update_chase_policy(payload: ChasePolicyReq, request: Request) -> dict[str, 
     except Exception:
         pass
     return {**pol, "updated_subs": updated_subs}
+
+
+@router.get("/hotlist")
+def get_hotlist(request: Request) -> dict[str, Any]:
+    return request.app.state.container.hotlist_service.get_status_view()
+
+
+@router.put("/hotlist")
+def update_hotlist(payload: HotlistConfigReq, request: Request) -> dict[str, Any]:
+    return request.app.state.container.hotlist_service.update_config(payload.model_dump())
+
+
+@router.post("/hotlist/sync")
+async def sync_hotlist_now(request: Request) -> dict[str, Any]:
+    c = request.app.state.container
+    return await asyncio.to_thread(c.hotlist_service.sync_now, force=True)
 
 
 @router.get("/poster/tmdb")

@@ -221,7 +221,7 @@ def test_pure_dv_exclusion_switch_and_api(tmp_path: Path, monkeypatch: pytest.Mo
     assert match_candidate_to_subscription(sp_pure, sub_allow_all) == 2
     assert match_candidate_to_subscription(sp_dual, sub_allow_all) == 2
 
-    pol = {"min_resolution": "2160p", "min_tag": "HDR", "exclude_tags": ["PURE_DV"], "sdr_fallback": True}
+    pol = {"min_resolution": "2160p", "min_tag": "HDR", "exclude_tags": ["PURE_DV"], "sdr_fallback": True, "auto_ep1_tv_donghua": True}
     assert check_auto_subscribe_eligibility("tv", [(p_pure_dv, sp_pure)], pol) is None
     auto_res = check_auto_subscribe_eligibility("tv", [(p_dual_dv, sp_dual)], pol)
     assert auto_res is not None

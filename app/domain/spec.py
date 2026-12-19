@@ -24,6 +24,8 @@ DEFAULT_CHASE_POLICY: dict[str, Any] = {
     "anime_min_tag": "SDR",
     "anime_exclude_tags": ["DV"],
     "anime_require_cr": True,
+    "auto_ep1_tv_donghua": False,
+    "auto_anime": True,
 }
 
 
@@ -125,6 +127,8 @@ def normalize_chase_policy(policy: dict[str, Any] | None) -> dict[str, Any]:
         "anime_min_tag": anime_tag,
         "anime_exclude_tags": anime_excl,
         "anime_require_cr": bool(src.get("anime_require_cr", True)),
+        "auto_ep1_tv_donghua": bool(src.get("auto_ep1_tv_donghua", DEFAULT_CHASE_POLICY["auto_ep1_tv_donghua"])),
+        "auto_anime": bool(src.get("auto_anime", DEFAULT_CHASE_POLICY["auto_anime"])),
     }
 
 
@@ -350,6 +354,8 @@ def check_auto_subscribe_eligibility(
     """Auto-subscribe TV/Donghua (Ep1 meeting policy) and Anime (meeting anime policy)."""
     pol = normalize_chase_policy(chase_policy)
     if category in ("tv", "donghua"):
+        if not pol["auto_ep1_tv_donghua"]:
+            return None
         floor = _policy_to_rule_sub(category, pol, sdr_fallback=False)
         has_ep1_match = any(
             (p.media_type != "short_drama")
@@ -374,6 +380,8 @@ def check_auto_subscribe_eligibility(
         return None
 
     if category == "anime":
+        if not pol["auto_anime"]:
+            return None
         floor = _policy_to_rule_sub("anime", pol, sdr_fallback=False)
         matched = [
             (p, sp)
@@ -396,6 +404,29 @@ def check_auto_subscribe_eligibility(
         return None
 
     return None
+
+
+def build_hotlist_subscription_spec(
+    category: str,
+    chase_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build subscription target spec from chase_policy for shows discovered via Douban hotlists."""
+    pol = normalize_chase_policy(chase_policy)
+    eff_cat = "anime" if category == "anime" else "tv"
+    floor = _policy_to_rule_sub(eff_cat, pol)
+    plat_prefix = f"{floor['target_platform']}:" if floor["target_platform"] else ""
+    dr_part = "HDR:60FPS" if floor["target_hfr"] else floor["target_dr"]
+    return {
+        "target_spec_key": f"{plat_prefix}{floor['target_resolution']}:{dr_part}",
+        "target_resolution": floor["target_resolution"],
+        "target_dr": floor["target_dr"],
+        "target_hfr": floor["target_hfr"],
+        "target_platform": floor["target_platform"],
+        "sdr_fallback": pol["sdr_fallback"],
+        "allow_dv": floor["allow_dv"],
+        "exclude_tags": list(floor["exclude_tags"]),
+        "source": "auto_hotlist",
+    }
 
 
 def build_emby_auto_subscription_spec(

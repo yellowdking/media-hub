@@ -104,6 +104,7 @@ class BackgroundScheduler:
             "qb_manager": 10,
             "rss_poll": 12,
             "renamer": 15,
+            "hotlist_sync": 25,
             "cd2_cleanup": 35,
             "upgrade_cleanup": 45,
         }

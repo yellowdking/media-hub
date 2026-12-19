@@ -183,6 +183,19 @@ def status_summary(request: Request) -> dict[str, Any]:
         cd2_st, cd2_det = "idle", "未启用"
     items.append({"key": "cd2", "label": "CloudDrive2", "status": cd2_st, "detail": cd2_det})
 
+    hl_cfg = c.hotlist_service.get_config()
+    hl_en = bool(hl_cfg.get("enabled"))
+    hl_err = str(getattr(c.hotlist_service, "last_error", "") or "").strip()
+    if hl_en and hl_err:
+        has_warn = True
+        issue_count += 1
+        hl_st, hl_det = "warn", hl_err[:40]
+    elif hl_en:
+        hl_st, hl_det = "ok", f"已启用 · {len(hl_cfg.get('lists') or [])} 榜"
+    else:
+        hl_st, hl_det = "idle", "未启用"
+    items.append({"key": "hotlist", "label": "热播榜", "status": hl_st, "detail": hl_det})
+
     disk_warn = str(getattr(c.qb_manager_service, "last_disk_warning", "") or "").strip()
     if disk_warn:
         has_warn = True
@@ -220,13 +233,15 @@ def update_mode(payload: ModePatch, request: Request) -> dict[str, Any]:
 @router.post("/trigger/{job_name}")
 async def trigger_job(job_name: str, request: Request) -> dict[str, Any]:
     c = request.app.state.container
-    valid = {"emby_sync", "rss_poll", "qb_manager", "renamer", "cd2_cleanup", "upgrade_cleanup", "gap_scan"}
+    valid = {"emby_sync", "rss_poll", "qb_manager", "renamer", "cd2_cleanup", "upgrade_cleanup", "hotlist_sync", "gap_scan"}
     if job_name not in valid:
         raise HTTPException(status_code=404, detail="未知任务")
     try:
         if job_name == "gap_scan":
             res = await asyncio.to_thread(c.library_service.scan_missing_episodes)
         else:
+            if job_name == "hotlist_sync":
+                c.hotlist_service.force_next_run = True
             res = await c.scheduler.run_now(job_name)
         return {"ok": True, "result": res}
     except Exception as exc:

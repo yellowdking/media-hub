@@ -17,20 +17,24 @@ def test_auto_subscribe_tv_ep1_4k_hdr_vs_dv_and_sdr() -> None:
     ep1_dv = parse_torrent_title("DV Show S01E01 2026 2160p WEB-DL H.265 DoVi-TeamWebA [视界剧]")
     ep3_hdr = parse_torrent_title("Mid Show S01E03 2026 2160p WEB-DL H.265 HDR-TeamWebA [半途剧]")
 
-    auto_ok = check_auto_subscribe_eligibility("tv", [(ep1_hdr, build_spec_profile(ep1_hdr, "tv"))])
+    # Default policy disables blind TV/donghua Ep1 auto-subscribe (driven by hotlist instead)
+    assert check_auto_subscribe_eligibility("tv", [(ep1_hdr, build_spec_profile(ep1_hdr, "tv"))]) is None
+
+    ep1_policy = {"auto_ep1_tv_donghua": True}
+    auto_ok = check_auto_subscribe_eligibility("tv", [(ep1_hdr, build_spec_profile(ep1_hdr, "tv"))], ep1_policy)
     assert auto_ok is not None
     assert auto_ok["target_spec_key"] == "2160p:HDR"
     assert auto_ok["sdr_fallback"] is True
     assert auto_ok["allow_dv"] is False
 
     # DV Ep1 must NOT auto-subscribe when DV is excluded
-    assert check_auto_subscribe_eligibility("tv", [(ep1_dv, build_spec_profile(ep1_dv, "tv"))]) is None
+    assert check_auto_subscribe_eligibility("tv", [(ep1_dv, build_spec_profile(ep1_dv, "tv"))], ep1_policy) is None
     # Episode 3 without Episode 1 must NOT auto-subscribe
-    assert check_auto_subscribe_eligibility("tv", [(ep3_hdr, build_spec_profile(ep3_hdr, "tv"))]) is None
+    assert check_auto_subscribe_eligibility("tv", [(ep3_hdr, build_spec_profile(ep3_hdr, "tv"))], ep1_policy) is None
 
     # Complete Season 1 2160p HDR pack & CR anime pack auto-subscribe too
     s1_pack = parse_torrent_title("[剧集]Pack Show S01 Complete 2026 2160p WEB-DL H265 HDR-TeamWebA[合集剧 全8集][28.0 GB]")
-    auto_pack = check_auto_subscribe_eligibility("tv", [(s1_pack, build_spec_profile(s1_pack, "tv"))])
+    auto_pack = check_auto_subscribe_eligibility("tv", [(s1_pack, build_spec_profile(s1_pack, "tv"))], ep1_policy)
     assert auto_pack is not None
     assert auto_pack["target_spec_key"] == "2160p:HDR"
 

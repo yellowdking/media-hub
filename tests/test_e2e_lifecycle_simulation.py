@@ -372,6 +372,7 @@ def test_full_isolated_e2e_lifecycle_simulation(tmp_path: Path, monkeypatch: Any
         )
         client.post("/api/downloader/clients", json={"name": "QB1", "host": "http://127.0.0.1:8080"})
         client.put("/api/downloader/target", json={"qb_client": "QB1", "category": "web", "save_path": "/downloads/web", "add_paused": True})
+        c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
         client.post(
             "/api/downloader/rules",
             json={"client_name": "QB1", "category": "web", "delay_start_hours": 0.5, "seed_mode": "fixed", "seed_fixed_minutes": 0},

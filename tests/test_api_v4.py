@@ -161,7 +161,8 @@ def test_v4_api_end_to_end(tmp_path: Path) -> None:
             ],
         )
 
-        # Home wall shows only unsubscribed/non-Emby 88889; 88888 auto-enrolls into Following
+        # Home wall shows only unsubscribed/non-Emby 88889; 88888 auto-enrolls into Following when auto_ep1_tv_donghua is enabled
+        c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
         wall = client.get("/api/wall?category=tv").json()
         assert len(wall["cards"]) == 1
         card = wall["cards"][0]
@@ -797,6 +798,7 @@ def test_rename_qb_client_cascades_all_references(tmp_path: Path) -> None:
 def test_complete_pack_auto_download_dedup_and_upgrade(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "packs.db", start_scheduler=False)
     c = app.state.container
+    c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
 
     with TestClient(app) as client:
         feed = client.post(
@@ -927,6 +929,7 @@ def test_complete_pack_auto_download_dedup_and_upgrade(tmp_path: Path) -> None:
 def test_multi_download_targets_crud_routing_and_client_isolation(tmp_path: Path, monkeypatch) -> None:
     app = create_app(db_path=tmp_path / "targets.db", start_scheduler=False)
     c = app.state.container
+    c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
 
     with TestClient(app) as client:
         client.post("/api/downloader/clients", json={"name": "QBMain", "host": "http://127.0.0.1:8080"})

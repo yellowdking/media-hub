@@ -97,6 +97,7 @@ def test_parse_8k_and_custom_spec_floor_selection() -> None:
         "anime_min_tag": "SDR",
         "anime_exclude_tags": ["DV"],
         "anime_require_cr": True,
+        "auto_ep1_tv_donghua": True,
     }
     sub_spec = check_auto_subscribe_eligibility(
         "tv",

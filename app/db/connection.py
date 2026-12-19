@@ -131,6 +131,25 @@ class Database:
                 "anime_min_tag": "SDR",
                 "anime_exclude_tags": ["DV"],
                 "anime_require_cr": True,
+                "auto_ep1_tv_donghua": False,
+                "auto_anime": True,
+            },
+            "hotlist": {
+                "enabled": True,
+                "lists": [
+                    "tv_domestic",
+                    "tv_chinese_best_weekly",
+                    "tv_korean",
+                    "tv_global_best_weekly",
+                    "tv_japanese",
+                    "tv_american",
+                    "tv_animation",
+                ],
+                "top_n": 20,
+                "min_rating": 6.5,
+                "unrated_top_n": 5,
+                "interval_hours": 6,
+                "search_rss_on_subscribe": True,
             },
         }
         for key, value in defaults.items():

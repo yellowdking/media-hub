@@ -23,6 +23,7 @@ from app.db.repositories import (
     TmdbMappingsRepo,
 )
 from app.services.cd2_cleanup_service import Cd2CleanupService
+from app.services.hotlist_service import HotlistService
 from app.services.library_service import LibraryService
 from app.services.media_wall_service import MediaWallService
 from app.services.qb_manager_service import QbManagerService
@@ -60,6 +61,7 @@ class ServiceContainer:
     qb_manager_service: QbManagerService
     renamer_service: RenamerService
     cd2_cleanup_service: Cd2CleanupService
+    hotlist_service: HotlistService
     scheduler: BackgroundScheduler
 
 
@@ -171,6 +173,17 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         tmdb_resolver=tmdb_resolver,
         library_service=library_service,
     )
+    hotlist_service = HotlistService(
+        settings_repo=settings_repo,
+        catalog_repo=catalog_repo,
+        mappings_repo=mappings_repo,
+        subs_repo=subs_repo,
+        emby_repo=emby_repo,
+        rss_items_repo=rss_items_repo,
+        downloads_repo=downloads_repo,
+        tmdb_resolver=tmdb_resolver,
+        wall_service=wall_service,
+    )
 
     scheduler = BackgroundScheduler()
     scheduler.register("emby_sync", 900, library_service.sync_emby_library)
@@ -184,6 +197,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         lambda: cd2_cleanup_service.check_and_cleanup(execute=True, respect_cooldown=True),
     )
     scheduler.register("upgrade_cleanup", 300, wall_service.cleanup_superseded)
+    scheduler.register("hotlist_sync", 1800, hotlist_service.run_scheduled_sync)
 
     return ServiceContainer(
         db=db,
@@ -210,5 +224,6 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         qb_manager_service=qb_manager_service,
         renamer_service=renamer_service,
         cd2_cleanup_service=cd2_cleanup_service,
+        hotlist_service=hotlist_service,
         scheduler=scheduler,
     )
