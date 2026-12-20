@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -35,6 +36,36 @@ from app.services.tmdb_resolver import TmdbResolver
 
 logger = logging.getLogger(__name__)
 DOMAIN_STAGGER_SECONDS = 60
+BACKFILL_STALE_EPISODE_DAYS = 14
+
+
+def _is_stale_backfill_non_pack(
+    parsed: Any,
+    pub_date: str | None,
+    *,
+    max_age_days: int = BACKFILL_STALE_EPISODE_DAYS,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True if a backfill-searched non-complete-pack torrent is older than max_age_days."""
+    if getattr(parsed, "is_complete_pack", False):
+        return False
+    raw = str(pub_date or "").strip()
+    if not raw:
+        return False
+    pub_dt: datetime | None = None
+    try:
+        pub_dt = parsedate_to_datetime(raw)
+    except Exception:
+        try:
+            pub_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except Exception:
+            return False
+    if pub_dt is None:
+        return False
+    if pub_dt.tzinfo is None:
+        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+    ref = now_utc or datetime.now(timezone.utc)
+    return (ref - pub_dt).total_seconds() > max_age_days * 86400.0
 
 
 def _domain_key(url: str) -> str:
@@ -151,7 +182,14 @@ class RssIngestService:
         self.feeds_repo.update(fid, {"icon_path": saved, "site_origin": origin})
         return saved
 
-    def _resolve_and_store_items(self, feed: dict[str, Any], items: list[Any], *, allow_api_all: bool = False) -> int:
+    def _resolve_and_store_items(
+        self,
+        feed: dict[str, Any],
+        items: list[Any],
+        *,
+        allow_api_all: bool = False,
+        drop_stale_non_packs: bool = False,
+    ) -> int:
         if not bool(feed.get("for_chase", True)):
             entries = [
                 {
@@ -182,6 +220,8 @@ class RssIngestService:
                 enclosure_bytes=it.enclosure_bytes,
             )
             if parsed.media_type == "short_drama":
+                continue
+            if drop_stale_non_packs and _is_stale_backfill_non_pack(parsed, getattr(it, "pub_date", "")):
                 continue
             existing_pair = known_by_guid.get(it.guid_key)
             if existing_pair is not None:
@@ -413,7 +453,9 @@ class RssIngestService:
                     items = self.rss_client.fetch_feed(search_url, feed_id=int(feed["id"]), proxy=proxy or None)
                     feed_ok = True
                     if items:
-                        fetched_total += self._resolve_and_store_items(feed, items, allow_api_all=True)
+                        fetched_total += self._resolve_and_store_items(
+                            feed, items, allow_api_all=True, drop_stale_non_packs=True
+                        )
                         break
                 except Exception as exc:
                     err_s = redact_rss_secrets(str(exc))
