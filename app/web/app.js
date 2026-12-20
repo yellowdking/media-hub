@@ -491,13 +491,14 @@ function _renderHotlistItemsHtml(st) {
     : "";
   const rows = (st?.items || []).map((it) => {
     const [lbl, cls] = actMap[it.action] || [it.action || "", ""];
+    const srcTxt = it.source_summary || `${it.list_label || ""} #${it.rank || 0}`;
     const scoreTxt = it.rating > 0 ? Number(it.rating).toFixed(1) : "未开分";
     const clickAttr = it.tmdb_id ? `style="cursor:pointer;margin-bottom:6px" onclick="openMediaDetail(${Number(it.tmdb_id)}, 'tv')"` : `style="margin-bottom:6px"`;
     return `
       <div class="spec-card" ${clickAttr}>
         <div>
           <strong style="font-size:13px">${esc(it.title)}</strong>
-          <div class="muted" style="font-size:11px">${esc(it.list_label || "")} #${it.rank || 0} · ${esc(scoreTxt)}</div>
+          <div class="muted" style="font-size:11px">${esc(srcTxt)} · ${esc(scoreTxt)}</div>
         </div>
         <span class="tag ${cls}">${esc(lbl)}</span>
       </div>
@@ -509,6 +510,10 @@ function _renderHotlistItemsHtml(st) {
 async function openHotlistDrawer() {
   const data = await api("/api/wall/hotlist");
   const cfg = data.config || {};
+  const activePlatSet = new Set(cfg.platforms || []);
+  const platPillsHtml = (data.available_platforms || []).map(
+    (x) => `<span class="pill ${activePlatSet.has(x.id) ? "active" : ""}" data-hl-plat="${esc(x.id)}" onclick="this.classList.toggle('active')">${esc(x.label)}</span>`
+  ).join("");
   const activeSet = new Set(cfg.lists || []);
   const pillsHtml = (data.available_lists || []).map(
     (x) => `<span class="pill ${activeSet.has(x.id) ? "active" : ""}" data-hl="${esc(x.id)}" onclick="this.classList.toggle('active')">${esc(x.label)}</span>`
@@ -516,7 +521,11 @@ async function openHotlistDrawer() {
   openDrawer("热播榜", `
     <div class="switch-row" style="margin-bottom:10px"><span>启用</span>${switchHtml('id="hlEnabled"', cfg.enabled !== false)}</div>
     <div class="field" style="margin-bottom:10px">
-      <span class="field-lbl">榜单</span>
+      <span class="field-lbl">视频平台</span>
+      <div class="pill-group" id="hlPlatformPills">${platPillsHtml}</div>
+    </div>
+    <div class="field" style="margin-bottom:10px">
+      <span class="field-lbl">豆瓣榜单</span>
       <div class="pill-group" id="hlListPills">${pillsHtml}</div>
     </div>
     <div class="grid-2" style="margin-bottom:8px">
@@ -539,6 +548,7 @@ async function openHotlistDrawer() {
 function _collectHotlistPayload() {
   return {
     enabled: document.getElementById("hlEnabled")?.checked ?? true,
+    platforms: [...document.querySelectorAll("#hlPlatformPills .pill.active")].map((el) => el.dataset.hlPlat).filter(Boolean),
     lists: [...document.querySelectorAll("#hlListPills .pill.active")].map((el) => el.dataset.hl).filter(Boolean),
     top_n: Math.max(1, Math.min(50, Number(document.getElementById("hlTopN")?.value || 20))),
     min_rating: Math.max(0, Math.min(9.5, Number(document.getElementById("hlMinRating")?.value || 6.5))),

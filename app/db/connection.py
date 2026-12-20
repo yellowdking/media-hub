@@ -136,6 +136,7 @@ class Database:
             },
             "hotlist": {
                 "enabled": True,
+                "platforms": ["tencent", "iqiyi", "youku"],
                 "lists": [
                     "tv_domestic",
                     "tv_chinese_best_weekly",

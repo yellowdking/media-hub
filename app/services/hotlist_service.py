@@ -1,13 +1,21 @@
-"""Douban hotlist tracking, rating/rank filtering, two-stage TMDB resolution, and auto-subscription."""
+"""Multi-platform hotlist tracking (Douban + Tencent/iQIYI/Youku), fusion gating, TMDB resolution, and auto-subscription."""
 
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from app.clients.cn_platforms import (
+    CN_PLATFORMS,
+    DEFAULT_PLATFORM_IDS,
+    PLATFORM_LABELS,
+    VALID_PLATFORM_IDS,
+    CnPlatformsClient,
+)
 from app.clients.douban import (
     COLLECTION_LABELS,
     DEFAULT_HOTLIST_IDS,
@@ -42,8 +50,12 @@ MAX_DOUBAN_DETAIL_PER_SYNC = 25
 MAX_RESOLVED_CACHE_ENTRIES = 500
 MAX_STATE_ITEMS = 40
 
+_CJK_INLINE_DIGIT_RE = re.compile(r"([\u4e00-\u9fff])([2-5])([\u4e00-\u9fff])")
+_DIGIT_TO_ROMAN: dict[str, str] = {"2": "II", "3": "III", "4": "IV", "5": "V"}
+
 DEFAULT_HOTLIST_CONFIG: dict[str, Any] = {
     "enabled": True,
+    "platforms": list(DEFAULT_PLATFORM_IDS),
     "lists": list(DEFAULT_HOTLIST_IDS),
     "top_n": 20,
     "min_rating": 6.5,
@@ -54,8 +66,15 @@ DEFAULT_HOTLIST_CONFIG: dict[str, Any] = {
 
 
 def normalize_hotlist_config(raw: dict[str, Any] | None) -> dict[str, Any]:
-    """Validate and clamp Douban hotlist settings at boundaries."""
+    """Validate and clamp multi-platform hotlist settings at boundaries."""
     src = raw if isinstance(raw, dict) else {}
+    if "platforms" in src and isinstance(src["platforms"], list):
+        platforms = list(
+            dict.fromkeys(str(x).strip().lower() for x in src["platforms"] if str(x).strip().lower() in VALID_PLATFORM_IDS)
+        )
+    else:
+        platforms = list(DEFAULT_HOTLIST_CONFIG["platforms"])
+
     if "lists" in src and isinstance(src["lists"], list):
         lists = list(dict.fromkeys(str(x).strip() for x in src["lists"] if str(x).strip() in VALID_COLLECTION_IDS))
     else:
@@ -83,6 +102,7 @@ def normalize_hotlist_config(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     return {
         "enabled": bool(src.get("enabled", DEFAULT_HOTLIST_CONFIG["enabled"])),
+        "platforms": platforms,
         "lists": lists,
         "top_n": top_n,
         "min_rating": min_rating,
@@ -132,6 +152,148 @@ def evaluate_hotlist_item(
     return False, "unrated_beyond_top_n"
 
 
+def evaluate_fused_candidate(
+    cand: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    allow_variety: bool,
+    current_year: int | None = None,
+) -> tuple[bool, str]:
+    """Evaluate a fused cross-platform candidate (global vetoes -> single-source or resonance admit)."""
+    min_rating = float(cfg.get("min_rating", 6.5))
+    douban_rating = float(cand.get("rating") or 0.0)
+    if douban_rating > 0.0 and douban_rating < min_rating:
+        return False, f"low_rating:{douban_rating:.1f}"
+
+    iqiyi_score = float(cand.get("iqiyi_score") or 0.0)
+    if douban_rating == 0.0 and 0.0 < iqiyi_score < 6.0:
+        return False, f"low_platform_score:{iqiyi_score:.1f}"
+
+    if bool(cand.get("is_variety")) and not allow_variety:
+        return False, "variety_disabled"
+
+    cur_yr = int(current_year or datetime.now(timezone.utc).year)
+    item_yr = cand.get("year")
+    if item_yr is not None:
+        try:
+            is_ongoing_anim = bool(cand.get("is_animation")) and (
+                bool(cand.get("is_nianfan")) or bool(cand.get("is_updating"))
+            )
+            if int(item_yr) < cur_yr - 1 and not is_ongoing_anim:
+                return False, "old_year"
+        except (TypeError, ValueError):
+            pass
+
+    if bool(cand.get("single_admitted")):
+        return True, "single_admitted"
+
+    platforms_in_pool = cand.get("platforms_in_pool") or set()
+    if len(platforms_in_pool) >= 2:
+        return True, "multi_platform_resonance"
+
+    return False, "below_threshold"
+
+
+def check_post_tmdb_gates(
+    cat_row: dict[str, Any],
+    cand: dict[str, Any],
+    *,
+    inferred_season: int = 1,
+    in_emby: bool = False,
+    today: date | None = None,
+) -> tuple[bool, str]:
+    """Post-TMDB anti-noise gates: kids shorts, micro-drama runtime, unreleased series/sequels, stale reruns."""
+    ref_today = today or datetime.now(timezone.utc).date()
+    horizon = (ref_today + timedelta(days=2)).isoformat()
+
+    cat = str(cat_row.get("category") or "tv")
+    genres = set(cat_row.get("genres") or [])
+    seasons_meta = cat_row.get("seasons_meta") if isinstance(cat_row.get("seasons_meta"), dict) else {}
+
+    # Kids genre filter on non-Douban CN platform anime lists (blocks 开心锤锤, 少儿短片)
+    if not cand.get("douban_id") and not in_emby:
+        if 10762 in genres or "10762" in genres:
+            return False, "kids_short"
+
+    origin_countries = {str(c).upper() for c in (seasons_meta.get("origin_country") or []) if c}
+    if not origin_countries:
+        origin_countries = {str(c).upper() for c in (cand.get("countries_iso") or []) if c}
+
+    # Gate 1: Runtime filter (when positive runtime is known on TMDB)
+    try:
+        runtime_min = int(seasons_meta.get("runtime_min") or 0)
+    except (TypeError, ValueError):
+        runtime_min = 0
+    if runtime_min > 0:
+        if cat in ("anime", "donghua"):
+            if runtime_min < 7:
+                return False, "short_anime_runtime"
+        elif cat == "tv":
+            if "CN" in origin_countries:
+                if runtime_min < 24:
+                    return False, "micro_drama_runtime"
+            elif runtime_min < 18:
+                return False, "short_tv_runtime"
+
+    # Gate 2: Unreleased / future air-date filter (series-level & sequel-level)
+    first_air = str(seasons_meta.get("first_air_date") or "")[:10]
+    last_air = str(seasons_meta.get("last_air_date") or "")[:10]
+    next_air = str(seasons_meta.get("next_air_date") or "")[:10]
+    status_low = str(cat_row.get("status") or "").strip().lower()
+    upcoming_floor = (ref_today - timedelta(days=2)).isoformat()
+
+    if first_air and first_air > horizon:
+        return False, "unreleased_future"
+    if not first_air:
+        if status_low in ("planned", "in production", "pilot", "rumored"):
+            return False, "unreleased_no_date"
+        if "first_air_date" in seasons_meta and not last_air:
+            return False, "unreleased_no_date"
+
+    if int(inferred_season or 1) >= 2:
+        s_key = str(int(inferred_season))
+        s_dates = seasons_meta.get("air_dates") if isinstance(seasons_meta.get("air_dates"), dict) else {}
+        s_counts = seasons_meta.get("counts") if isinstance(seasons_meta.get("counts"), dict) else {}
+        s_air = str(s_dates.get(s_key) or "")[:10]
+        if s_air and s_air > horizon:
+            return False, "unreleased_season_future"
+        if s_counts and s_key not in s_counts:
+            recent_cut = (ref_today - timedelta(days=60)).isoformat()
+            soon_cut = (ref_today + timedelta(days=7)).isoformat()
+            is_active_cour = (bool(last_air) and last_air >= recent_cut) or (
+                bool(next_air) and upcoming_floor <= next_air <= soon_cut
+            )
+            if not is_active_cour:
+                return False, "unreleased_sequel"
+
+    # Gate 3: Stale ended & dormant hiatus catalog filter
+    is_ended = bool(cat_row.get("is_ended")) or status_low in ("ended", "canceled")
+    if is_ended:
+        if last_air:
+            if last_air < (ref_today - timedelta(days=90)).isoformat():
+                return False, "stale_ended"
+        elif first_air:
+            if first_air < (ref_today - timedelta(days=180)).isoformat():
+                return False, "stale_ended"
+        elif cat_row.get("year") is not None:
+            try:
+                if int(cat_row["year"]) < ref_today.year - 1:
+                    return False, "stale_ended"
+            except (TypeError, ValueError):
+                pass
+    elif last_air:
+        has_upcoming = bool(next_air) and upcoming_floor <= next_air <= (ref_today + timedelta(days=14)).isoformat()
+        if cat not in ("anime", "donghua"):
+            if not has_upcoming and last_air < (ref_today - timedelta(days=120)).isoformat():
+                return False, "stale_hiatus"
+        else:
+            is_ongoing = bool(cand.get("is_nianfan")) or bool(cand.get("is_updating"))
+            if not is_ongoing and not has_upcoming and last_air < (ref_today - timedelta(days=180)).isoformat():
+                return False, "stale_hiatus"
+
+    return True, "ok"
+
+
 def _parse_iso_dt(raw: str | None) -> datetime | None:
     if not raw:
         return None
@@ -144,8 +306,25 @@ def _parse_iso_dt(raw: str | None) -> datetime | None:
         return None
 
 
+def _fusion_key_for_title(title: str, *, is_animation: bool) -> tuple[str, int, bool]:
+    sp = split_season_from_title(title)
+    eff_base = norm_title(sp["alt_base"] or sp["base_title"] or title)
+    eff_season = int(sp["season"] or sp["alt_season"] or 1)
+    return eff_base, eff_season, bool(is_animation)
+
+
+def _roman_query_variant(query: str) -> str:
+    m = _CJK_INLINE_DIGIT_RE.search(query or "")
+    if not m:
+        return ""
+    rom = _DIGIT_TO_ROMAN.get(m.group(2))
+    if not rom:
+        return ""
+    return _CJK_INLINE_DIGIT_RE.sub(lambda mm: f"{mm.group(1)}{_DIGIT_TO_ROMAN.get(mm.group(2), mm.group(2))}{mm.group(3)}", query, count=1)
+
+
 class HotlistService:
-    """Sync Douban hotlists into spec-based auto-subscriptions with throttled RSS backfill."""
+    """Sync multi-platform hotlists (Douban + Tencent/iQIYI/Youku) into spec-based auto-subscriptions."""
 
     def __init__(
         self,
@@ -160,6 +339,7 @@ class HotlistService:
         tmdb_resolver: TmdbResolver,
         wall_service: Any,
         douban_client: DoubanClient | None = None,
+        cn_platforms_client: CnPlatformsClient | None = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.catalog_repo = catalog_repo
@@ -171,6 +351,7 @@ class HotlistService:
         self.tmdb_resolver = tmdb_resolver
         self.wall_service = wall_service
         self._injected_douban = douban_client
+        self._injected_cn_platforms = cn_platforms_client
         self._lock = threading.Lock()
         self.last_error: str = ""
         self.force_next_run: bool = False
@@ -182,6 +363,15 @@ class HotlistService:
             return self._injected_douban
         proxy = (self.settings_repo.get("proxy").get("url") or "").strip()
         return DoubanClient(proxy=proxy)
+
+    def get_cn_platforms_client(self) -> CnPlatformsClient | None:
+        if self._injected_cn_platforms is not None:
+            return self._injected_cn_platforms
+        if self._injected_douban is not None:
+            # Keep unit tests that inject only a fake Douban client strictly offline
+            return None
+        proxy = (self.settings_repo.get("proxy").get("url") or "").strip()
+        return CnPlatformsClient(proxy=proxy)
 
     def get_config(self) -> dict[str, Any]:
         return normalize_hotlist_config(self.settings_repo.get("hotlist"))
@@ -196,6 +386,7 @@ class HotlistService:
         st = self.settings_repo.get("hotlist_state") or {}
         return {
             "config": cfg,
+            "available_platforms": [{"id": pid, "label": lbl} for pid, lbl, _ in CN_PLATFORMS],
             "available_lists": [{"id": cid, "label": lbl} for cid, lbl, _ in DOUBAN_COLLECTIONS],
             "state": {
                 "last_synced_at": str(st.get("last_synced_at") or ""),
@@ -221,6 +412,8 @@ class HotlistService:
         douban_year: int | None,
         countries_iso: list[str],
         is_animation: bool,
+        is_nianfan: bool = False,
+        current_year: int | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         clean_queries = [q.strip() for q in dict.fromkeys(queries) if q and q.strip()]
         if not clean_queries:
@@ -229,8 +422,9 @@ class HotlistService:
         if not norm_queries:
             return False, None
 
+        cur_yr = int(current_year or datetime.now(timezone.utc).year)
         pool: dict[int, dict[str, Any]] = {}
-        search_year = douban_year if season <= 1 else None
+        search_year = douban_year if (season <= 1 and not is_nianfan) else None
         for q in clean_queries[:4]:
             try:
                 rows = tmdb.search_tv(q, year=search_year)
@@ -297,9 +491,11 @@ class HotlistService:
             elif cand_is_anim:
                 pts -= 25
                 hard_conflict = True
+            elif gids:
+                pts += 10
 
             if douban_year and cand_yr:
-                if season <= 1:
+                if season <= 1 and not is_animation and not is_nianfan:
                     if abs(cand_yr - douban_year) <= 1:
                         pts += 25
                     elif abs(cand_yr - douban_year) >= 3:
@@ -309,6 +505,15 @@ class HotlistService:
                         pts += 15
                     else:
                         pts -= 25
+            elif douban_year is None and cand_yr is not None:
+                if not is_animation and not is_nianfan and season <= 1:
+                    if cand_yr >= cur_yr - 1:
+                        pts += 15
+                    elif cand_yr <= cur_yr - 3:
+                        pts -= 15
+                else:
+                    if cand_yr <= cur_yr + 1:
+                        pts += 10
 
             scored.append((pts, title_pts, hard_conflict, r))
 
@@ -331,19 +536,36 @@ class HotlistService:
         douban: DoubanClient,
         resolved_cache: dict[str, dict[str, Any]],
         detail_budget: list[int],
+        current_year: int | None = None,
     ) -> dict[str, Any] | None:
-        did = str(item["douban_id"])
-        cached = resolved_cache.get(did)
+        did = str(item.get("douban_id") or "").strip()
+        is_anim = bool(item.get("is_animation"))
+        is_nianfan = bool(item.get("is_nianfan"))
+        eff_base, eff_season, _ = _fusion_key_for_title(item["title"], is_animation=is_anim)
+        cache_key = did if did else f"plat:{eff_base}:s{eff_season}:a{int(is_anim)}"
+
+        cached = resolved_cache.get(cache_key)
         if isinstance(cached, dict) and cached.get("tmdb_id"):
             cid_int = int(cached["tmdb_id"])
             cat_row = self.catalog_repo.get(cid_int, "tv")
             if cat_row is not None:
+                smeta = cat_row.get("seasons_meta")
+                if not isinstance(smeta, dict) or "first_air_date" not in smeta:
+                    try:
+                        cat_row = self.tmdb_resolver._fetch_and_store_catalog(
+                            tmdb=tmdb,
+                            tmdb_id=cid_int,
+                            tmdb_kind="tv",
+                            parsed_media_type=str(cat_row.get("category") or "tv"),
+                        )
+                    except Exception:
+                        pass
                 return {
                     "tmdb_id": cid_int,
                     "tmdb_kind": "tv",
                     "category": cat_row.get("category") or cached.get("category") or "tv",
                     "title": cat_row.get("title") or cached.get("title") or item["title"],
-                    "season": int(cached.get("season") or 1),
+                    "season": int(cached.get("season") or eff_season or 1),
                     "cat_row": cat_row,
                 }
 
@@ -352,14 +574,20 @@ class HotlistService:
         inferred_season = int(split["season"] or 1)
         douban_year = item.get("year")
         countries_iso = list(item.get("countries_iso") or [])
-        is_anim = bool(item.get("is_animation"))
 
-        # Stage 1a: direct title / stripped season title
+        # Stage 1a: direct title / stripped season title + Roman numeral & 年番 variants
         stage1_queries = [base_title]
+        rom_var = _roman_query_variant(base_title)
+        if rom_var and rom_var not in stage1_queries:
+            stage1_queries.append(rom_var)
         if item.get("original_title"):
             orig_sp = split_season_from_title(item["original_title"])
             if orig_sp["base_title"] and orig_sp["base_title"] not in stage1_queries:
                 stage1_queries.append(orig_sp["base_title"])
+        for rt in item.get("raw_titles") or []:
+            if rt and rt not in stage1_queries:
+                stage1_queries.append(rt)
+
         confident, matched_raw = self._score_tmdb_candidates(
             tmdb,
             queries=stage1_queries,
@@ -367,6 +595,8 @@ class HotlistService:
             douban_year=douban_year,
             countries_iso=countries_iso,
             is_animation=is_anim,
+            is_nianfan=is_nianfan,
+            current_year=current_year,
         )
 
         # Stage 1b: CJK trailing-digit sequel fallback (e.g. "喜人奇妙夜3" -> "喜人奇妙夜", season=3)
@@ -379,14 +609,17 @@ class HotlistService:
                 douban_year=douban_year,
                 countries_iso=countries_iso,
                 is_animation=is_anim,
+                is_nianfan=is_nianfan,
+                current_year=current_year,
             )
 
         extra_aliases: list[str] = [base_title]
-        if item["title"] not in extra_aliases:
-            extra_aliases.append(item["title"])
+        for rt in [item["title"], *(item.get("raw_titles") or [])]:
+            if rt and rt not in extra_aliases:
+                extra_aliases.append(rt)
 
         # Stage 2: on-demand Douban /tv/{douban_id} detail fallback for foreign/HK/TW translations
-        if not confident and detail_budget[0] > 0:
+        if not confident and did and detail_budget[0] > 0:
             detail_budget[0] -= 1
             if self.request_delay > 0:
                 time.sleep(self.request_delay)
@@ -437,6 +670,8 @@ class HotlistService:
                     douban_year=det_year,
                     countries_iso=det_countries,
                     is_animation=is_anim,
+                    is_nianfan=is_nianfan,
+                    current_year=current_year,
                 )
                 if confident:
                     inferred_season = s2_season
@@ -470,7 +705,7 @@ class HotlistService:
                 )
         self.tmdb_resolver.refresh_indexes()
 
-        resolved_cache[did] = {
+        resolved_cache[cache_key] = {
             "tmdb_id": tid,
             "tmdb_kind": "tv",
             "category": cat_row["category"],
@@ -505,7 +740,7 @@ class HotlistService:
         return len(unlinked)
 
     def sync_now(self, *, force: bool = False) -> dict[str, Any]:
-        """Fetch enabled Douban hotlists, filter by rank/rating, resolve TMDB, and auto-subscribe."""
+        """Fetch enabled Douban + CN platform hotlists, fuse, gate, resolve TMDB, and auto-subscribe."""
         with self._lock:
             cfg = self.get_config()
             state_prev = self.settings_repo.get("hotlist_state") or {}
@@ -519,7 +754,7 @@ class HotlistService:
                     if elapsed < int(cfg["interval_hours"]) * 3600:
                         return {"status": "skipped_fresh", "subscribed": 0}
 
-            if not cfg["lists"]:
+            if not cfg["lists"] and not cfg["platforms"]:
                 return {"status": "no_lists", "subscribed": 0}
 
             tmdb = self.tmdb_resolver.get_tmdb_client()
@@ -527,18 +762,74 @@ class HotlistService:
                 return {"status": "skipped_no_tmdb", "subscribed": 0}
 
             douban = self.get_douban_client()
+            cn_client = self.get_cn_platforms_client()
             allow_variety = any(cid in VARIETY_COLLECTIONS for cid in cfg["lists"])
-            cur_year = datetime.now(timezone.utc).year
+            now_dt = datetime.now(timezone.utc)
+            cur_year = now_dt.year
+            ref_today = now_dt.date()
             chase_policy = self.settings_repo.get("chase_policy")
 
             fetched_count = 0
             errors: list[str] = []
-            qualified_by_did: dict[str, dict[str, Any]] = {}
 
+            # Ingest First -> Fuse -> Gate Second
+            fused_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+            did_to_key: dict[str, tuple[Any, ...]] = {}
+
+            def _get_or_create_fused(
+                *,
+                title: str,
+                is_animation: bool,
+                douban_id: str = "",
+                list_label: str = "",
+                rank: int = 999,
+            ) -> dict[str, Any]:
+                key: tuple[Any, ...] | None = did_to_key.get(douban_id) if douban_id else None
+                if key is None:
+                    base_key: tuple[Any, ...] = _fusion_key_for_title(title, is_animation=is_animation)
+                    existing_at_base = fused_by_key.get(base_key)
+                    if (
+                        douban_id
+                        and existing_at_base is not None
+                        and existing_at_base.get("douban_id")
+                        and existing_at_base["douban_id"] != douban_id
+                    ):
+                        key = (*base_key, douban_id)
+                    else:
+                        key = base_key
+                cand = fused_by_key.get(key)
+                if cand is None:
+                    cand = {
+                        "douban_id": douban_id,
+                        "title": title,
+                        "raw_titles": [title],
+                        "original_title": "",
+                        "year": None,
+                        "rating": 0.0,
+                        "iqiyi_score": 0.0,
+                        "rank": rank,
+                        "list_label": list_label,
+                        "list_labels": [list_label] if list_label else [],
+                        "source_badges": [],
+                        "platforms_in_pool": set(),
+                        "single_admitted": False,
+                        "is_animation": bool(is_animation),
+                        "is_variety": False,
+                        "is_doc": False,
+                        "is_nianfan": False,
+                        "is_updating": False,
+                        "countries_iso": [],
+                    }
+                    fused_by_key[key] = cand
+                if douban_id and douban_id not in did_to_key:
+                    did_to_key[douban_id] = key
+                return cand
+
+            # 1. Fetch Douban collections (count >= 25 for 25-deep rating veto shield)
             for idx, cid in enumerate(cfg["lists"]):
                 if idx > 0 and self.request_delay > 0:
                     time.sleep(self.request_delay)
-                eff_count = max(int(cfg["top_n"]), 10) if cid in WEEKLY_BEST_COLLECTIONS else int(cfg["top_n"])
+                eff_count = max(int(cfg["top_n"]), 25)
                 try:
                     items = douban.fetch_collection_items(cid, count=eff_count)
                 except Exception as exc:
@@ -548,20 +839,104 @@ class HotlistService:
                     continue
                 fetched_count += len(items)
                 for it in items:
-                    ok, _ = evaluate_hotlist_item(it, cfg, allow_variety=allow_variety, current_year=cur_year)
-                    if not ok:
+                    ok_single, _ = evaluate_hotlist_item(
+                        it, cfg, allow_variety=allow_variety, current_year=cur_year
+                    )
+                    did = str(it["douban_id"])
+                    cand = _get_or_create_fused(
+                        title=it["title"],
+                        is_animation=bool(it.get("is_animation")),
+                        douban_id=did,
+                        list_label=it["list_label"],
+                        rank=int(it["rank"]),
+                    )
+                    if not cand["douban_id"]:
+                        cand["douban_id"] = did
+                        cand["title"] = it["title"]
+                    if it["title"] not in cand["raw_titles"]:
+                        cand["raw_titles"].append(it["title"])
+                    if it.get("original_title") and not cand["original_title"]:
+                        cand["original_title"] = str(it["original_title"])
+                    if it.get("year") is not None and cand["year"] is None:
+                        cand["year"] = it["year"]
+                    if float(it.get("rating") or 0.0) > cand["rating"]:
+                        cand["rating"] = float(it["rating"])
+                    if int(it["rank"]) < cand["rank"]:
+                        cand["rank"] = int(it["rank"])
+                    if it["list_label"] not in cand["list_labels"]:
+                        cand["list_labels"].append(it["list_label"])
+                    badge = f"{it['list_label']} #{int(it['rank'])}"
+                    if badge not in cand["source_badges"]:
+                        cand["source_badges"].append(badge)
+                    for iso in it.get("countries_iso") or []:
+                        if iso not in cand["countries_iso"]:
+                            cand["countries_iso"].append(iso)
+                    if it.get("is_variety"):
+                        cand["is_variety"] = True
+                    if it.get("is_doc"):
+                        cand["is_doc"] = True
+                    if ok_single:
+                        cand["single_admitted"] = True
+                    if int(it["rank"]) <= max(int(cfg["top_n"]), 15) and not (
+                        bool(it.get("is_variety")) and not allow_variety
+                    ):
+                        cand["platforms_in_pool"].add("douban")
+
+            # 2. Fetch enabled CN video platforms (Tencent Video, iQIYI, Youku)
+            if cn_client is not None and cfg["platforms"]:
+                for p_idx, pid in enumerate(cfg["platforms"]):
+                    if (cfg["lists"] or p_idx > 0) and self.request_delay > 0:
+                        time.sleep(self.request_delay)
+                    try:
+                        p_items = cn_client.fetch_platform_items(pid)
+                    except Exception as exc:
+                        err_txt = f"{PLATFORM_LABELS.get(pid, pid)}: {exc}"
+                        logger.warning("拉取平台热播榜失败 (%s): %s", pid, exc)
+                        errors.append(err_txt)
                         continue
-                    did = it["douban_id"]
-                    prev = qualified_by_did.get(did)
-                    if prev is None:
-                        qualified_by_did[did] = {**it, "list_labels": [it["list_label"]]}
-                    else:
-                        if it["list_label"] not in prev["list_labels"]:
-                            prev["list_labels"].append(it["list_label"])
-                        if it["rank"] < prev["rank"]:
-                            prev["rank"] = it["rank"]
-                        if it["rating"] > prev["rating"]:
-                            prev["rating"] = it["rating"]
+                    fetched_count += len(p_items)
+                    for it in p_items:
+                        cand = _get_or_create_fused(
+                            title=it["title"],
+                            is_animation=bool(it.get("is_animation")),
+                            list_label=it["list_label"],
+                            rank=int(it["rank"]),
+                        )
+                        for rt in (it["title"], it.get("raw_title") or ""):
+                            if rt and rt not in cand["raw_titles"]:
+                                cand["raw_titles"].append(rt)
+                        if int(it["rank"]) < cand["rank"]:
+                            cand["rank"] = int(it["rank"])
+                        if it["list_label"] not in cand["list_labels"]:
+                            cand["list_labels"].append(it["list_label"])
+                        badge = f"{it['list_label']} #{int(it['rank'])}"
+                        if badge not in cand["source_badges"]:
+                            cand["source_badges"].append(badge)
+                        if it["platform"] == "iqiyi" and float(it.get("platform_score") or 0.0) > 0:
+                            cand["iqiyi_score"] = max(cand["iqiyi_score"], float(it["platform_score"]))
+                        if it.get("is_nianfan"):
+                            cand["is_nianfan"] = True
+                        if it.get("is_updating"):
+                            cand["is_updating"] = True
+                        if it.get("admit_single"):
+                            cand["single_admitted"] = True
+                        if it.get("in_resonance_pool"):
+                            cand["platforms_in_pool"].add(it["platform"])
+
+            # 3. Evaluate fused candidates (pre-TMDB vetoes + single/resonance admission)
+            qualified_candidates: list[dict[str, Any]] = []
+            for cand in fused_by_key.values():
+                ok, _ = evaluate_fused_candidate(
+                    cand, cfg, allow_variety=allow_variety, current_year=cur_year
+                )
+                if ok:
+                    qualified_candidates.append(cand)
+
+            # Prioritize multi-platform resonance & higher ranks
+            qualified_candidates.sort(
+                key=lambda c: (len(c["platforms_in_pool"]), bool(c["douban_id"]), -int(c["rank"])),
+                reverse=True,
+            )
 
             resolved_cache: dict[str, dict[str, Any]] = dict(state_prev.get("resolved") or {})
             emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
@@ -569,25 +944,29 @@ class HotlistService:
 
             subscribed_ids: list[int] = []
             revived_ids: list[int] = []
+            seen_tmdb_ids: set[int] = set()
             summary_items: list[dict[str, Any]] = []
 
-            for item in qualified_by_did.values():
+            for item in qualified_candidates:
                 res = self._resolve_item_to_tmdb(
                     item,
                     tmdb=tmdb,
                     douban=douban,
                     resolved_cache=resolved_cache,
                     detail_budget=detail_budget,
+                    current_year=cur_year,
                 )
-                list_disp = "/".join(item.get("list_labels") or [item["list_label"]])
+                list_disp = "/".join(item.get("list_labels") or [item.get("list_label") or ""])
+                source_summary = " · ".join((item.get("source_badges") or [])[:2]) or f"{list_disp} #{item['rank']}"
                 if res is None:
                     summary_items.append(
                         {
-                            "douban_id": item["douban_id"],
+                            "douban_id": item.get("douban_id") or "",
                             "title": item["title"],
                             "rating": item["rating"],
                             "rank": item["rank"],
                             "list_label": list_disp,
+                            "source_summary": source_summary,
                             "tmdb_id": None,
                             "category": "",
                             "action": "unmatched",
@@ -596,12 +975,44 @@ class HotlistService:
                     continue
 
                 tid = int(res["tmdb_id"])
+                if tid in seen_tmdb_ids:
+                    continue
+                seen_tmdb_ids.add(tid)
+
                 cat = str(res["category"] or "tv")
                 cat_row = res["cat_row"]
                 if cat == "variety" and not allow_variety:
                     continue
 
+                in_emby = tid in emby_by_tmdb
+                inferred_season = int(res.get("season") or 1)
                 existing_sub = self.subs_repo.get(tid, "tv")
+
+                # Post-TMDB anti-noise gates (refresh stale catalog metadata if >12h old so previously-unreleased shows can clear once premiered)
+                needs_gate = existing_sub is None or str(existing_sub.get("status") or "") == "completed"
+                if needs_gate:
+                    fetched_dt = _parse_iso_dt((cat_row or {}).get("fetched_at"))
+                    if fetched_dt is None or (datetime.now(timezone.utc) - fetched_dt) > timedelta(hours=12):
+                        try:
+                            cat_row = self.tmdb_resolver._fetch_and_store_catalog(
+                                tmdb=tmdb,
+                                tmdb_id=tid,
+                                tmdb_kind="tv",
+                                parsed_media_type=cat,
+                            )
+                        except Exception:
+                            pass
+                    gate_ok, gate_reason = check_post_tmdb_gates(
+                        cat_row or {},
+                        item,
+                        inferred_season=inferred_season,
+                        in_emby=in_emby,
+                        today=ref_today,
+                    )
+                    if not gate_ok:
+                        logger.debug("热播榜跳过 %s (tmdb=%s): %s", item["title"], tid, gate_reason)
+                        continue
+
                 action = "existing"
                 if existing_sub is not None:
                     st_val = str(existing_sub.get("status") or "")
@@ -609,18 +1020,7 @@ class HotlistService:
                         action = "ignored"
                     elif st_val == "paused":
                         action = "paused"
-                    elif st_val == "completed" and int(res.get("season") or 1) >= 2:
-                        fetched_dt = _parse_iso_dt((cat_row or {}).get("fetched_at"))
-                        if fetched_dt is None or (datetime.now(timezone.utc) - fetched_dt) > timedelta(hours=12):
-                            try:
-                                cat_row = self.tmdb_resolver._fetch_and_store_catalog(
-                                    tmdb=tmdb,
-                                    tmdb_id=tid,
-                                    tmdb_kind="tv",
-                                    parsed_media_type=cat,
-                                )
-                            except Exception:
-                                pass
+                    elif st_val == "completed" and inferred_season >= 2:
                         is_ended = bool((cat_row or {}).get("is_ended")) or str(
                             (cat_row or {}).get("status") or ""
                         ).strip().lower() in ("ended", "canceled")
@@ -634,7 +1034,6 @@ class HotlistService:
                     is_ended = bool((cat_row or {}).get("is_ended")) or str(
                         (cat_row or {}).get("status") or ""
                     ).strip().lower() in ("ended", "canceled")
-                    in_emby = tid in emby_by_tmdb
                     self.subs_repo.upsert(
                         {
                             "tmdb_id": tid,
@@ -651,11 +1050,12 @@ class HotlistService:
 
                 summary_items.append(
                     {
-                        "douban_id": item["douban_id"],
+                        "douban_id": item.get("douban_id") or "",
                         "title": (cat_row or {}).get("title") or item["title"],
                         "rating": item["rating"],
                         "rank": item["rank"],
                         "list_label": list_disp,
+                        "source_summary": source_summary,
                         "tmdb_id": tid,
                         "category": cat,
                         "action": action,
@@ -673,11 +1073,12 @@ class HotlistService:
 
             now_iso = utc_now_iso()
             self.last_error = "; ".join(errors)[:240]
+            post_gate_qualified = len(summary_items)
             state_to_save = {
                 "last_synced_at": now_iso,
                 "last_error": self.last_error,
                 "fetched_count": fetched_count,
-                "qualified_count": len(qualified_by_did),
+                "qualified_count": post_gate_qualified,
                 "subscribed_count": len(subscribed_ids),
                 "items": summary_items[:MAX_STATE_ITEMS],
                 "resolved": resolved_cache,
@@ -739,9 +1140,9 @@ class HotlistService:
                 self.settings_repo.set("hotlist_state", state_to_save)
 
             logger.info(
-                "豆瓣热播榜同步完成: 抓取 %d 条, 入选 %d 部, 新订 %d 部, 唤醒 %d 部, 补搜 %d 部",
+                "多源热播榜同步完成: 抓取 %d 条, 入选 %d 部, 新订 %d 部, 唤醒 %d 部, 补搜 %d 部",
                 fetched_count,
-                len(qualified_by_did),
+                post_gate_qualified,
                 len(subscribed_ids),
                 len(revived_ids),
                 rss_backfilled,
@@ -750,7 +1151,7 @@ class HotlistService:
                 "status": "ok" if not errors else "warn",
                 "errors": errors,
                 "fetched_count": fetched_count,
-                "qualified_count": len(qualified_by_did),
+                "qualified_count": post_gate_qualified,
                 "subscribed_count": len(subscribed_ids),
                 "revived_count": len(revived_ids),
                 "rss_backfilled": rss_backfilled,
@@ -759,7 +1160,7 @@ class HotlistService:
                     "last_synced_at": now_iso,
                     "last_error": self.last_error,
                     "fetched_count": fetched_count,
-                    "qualified_count": len(qualified_by_did),
+                    "qualified_count": post_gate_qualified,
                     "subscribed_count": len(subscribed_ids),
                     "items": summary_items[:MAX_STATE_ITEMS],
                 },

@@ -191,7 +191,8 @@ def status_summary(request: Request) -> dict[str, Any]:
         issue_count += 1
         hl_st, hl_det = "warn", hl_err[:40]
     elif hl_en:
-        hl_st, hl_det = "ok", f"已启用 · {len(hl_cfg.get('lists') or [])} 榜"
+        src_cnt = (1 if hl_cfg.get("lists") else 0) + len(hl_cfg.get("platforms") or [])
+        hl_st, hl_det = "ok", (f"已启用 · {src_cnt} 源" if src_cnt else "已启用")
     else:
         hl_st, hl_det = "idle", "未启用"
     items.append({"key": "hotlist", "label": "热播榜", "status": hl_st, "detail": hl_det})

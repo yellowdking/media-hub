@@ -64,12 +64,42 @@ _EXPLICIT_SEASON_CN_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_SEASON_EN_RE = re.compile(
-    r"^(?P<base>.+?)\s*(?:(?:Season|Series|Part)\s*(?P<en>\d{1,2})|S(?P<snum>\d{1,2})|시즌\s*(?P<kr>\d{1,2}))\s*$",
+    r"^(?P<base>.+?)\s*(?:(?:Season|Series|Part)\s*(?P<en>\d{1,2})|(?<![A-Za-z])S(?P<snum>\d{1,2})|시즌\s*(?P<kr>\d{1,2}))\s*$",
     re.IGNORECASE,
 )
 _TRAILING_CJK_SEASON_RE = re.compile(r"^(?P<alt>.*[\u4e00-\u9fff])\s*(?P<num>[2-9])\s*$")
+_FINAL_SEASON_RE = re.compile(r"^(?P<base>.+?)\s*(?:最终季|完结季|完结篇|最终章)\s*$")
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 _REGION_TAG_RE = re.compile(r"\s*[\(（]\s*(?:港|台|中|大陆|中国大陆|中国香港|中国台湾|日|韩|美|英|原名|豆瓣|剧版|动画版)\s*[\)）]\s*$")
+_ROMAN_NUMERAL_TABLE = str.maketrans(
+    {
+        "\u2160": "1",
+        "\u2161": "2",
+        "\u2162": "3",
+        "\u2163": "4",
+        "\u2164": "5",
+        "\u2165": "6",
+        "\u2166": "7",
+        "\u2167": "8",
+        "\u2168": "9",
+        "\u2169": "10",
+        "\u2170": "1",
+        "\u2171": "2",
+        "\u2172": "3",
+        "\u2173": "4",
+        "\u2174": "5",
+        "\u2175": "6",
+        "\u2176": "7",
+        "\u2177": "8",
+        "\u2178": "9",
+        "\u2179": "10",
+    }
+)
+
+
+def normalize_roman_numerals(text: str) -> str:
+    """Convert Unicode Roman numerals (Ⅰ..Ⅹ, ⅰ..ⅹ) to ASCII digits."""
+    return (text or "").translate(_ROMAN_NUMERAL_TABLE)
 
 
 def _parse_cn_or_int(token: str) -> int | None:
@@ -103,8 +133,8 @@ def clean_douban_alias(text: str) -> str:
 
 
 def split_season_from_title(title: str) -> dict[str, Any]:
-    """Extract base series title and season number from Douban Chinese/foreign titles."""
-    raw = (title or "").strip()
+    """Extract base series title and season number from Douban/platform Chinese/foreign titles."""
+    raw = normalize_roman_numerals((title or "").strip())
     if not raw:
         return {"base_title": "", "season": None, "alt_base": "", "alt_season": None}
 
@@ -121,6 +151,12 @@ def split_season_from_title(title: str) -> dict[str, Any]:
         num_str = m_en.group("en") or m_en.group("snum") or m_en.group("kr") or ""
         if base and num_str.isdigit() and 1 <= int(num_str) <= 99:
             return {"base_title": base, "season": int(num_str), "alt_base": "", "alt_season": None}
+
+    m_final = _FINAL_SEASON_RE.match(raw)
+    if m_final:
+        base = re.sub(r"[\s:：\-–—·]+$", "", m_final.group("base")).strip()
+        if len(base) >= 2:
+            return {"base_title": base, "season": 2, "alt_base": "", "alt_season": None}
 
     m_cjk_num = _TRAILING_CJK_SEASON_RE.match(raw)
     if m_cjk_num:

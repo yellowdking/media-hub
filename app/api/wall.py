@@ -47,6 +47,7 @@ class ChasePolicyReq(BaseModel):
 
 class HotlistConfigReq(BaseModel):
     enabled: bool = True
+    platforms: list[str] | None = None
     lists: list[str] = []
     top_n: int = 20
     min_rating: float = 6.5
@@ -282,7 +283,12 @@ def get_hotlist(request: Request) -> dict[str, Any]:
 
 @router.put("/hotlist")
 def update_hotlist(payload: HotlistConfigReq, request: Request) -> dict[str, Any]:
-    return request.app.state.container.hotlist_service.update_config(payload.model_dump())
+    svc = request.app.state.container.hotlist_service
+    merged = dict(svc.get_config())
+    for k, v in payload.model_dump().items():
+        if v is not None:
+            merged[k] = v
+    return svc.update_config(merged)
 
 
 @router.post("/hotlist/sync")

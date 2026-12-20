@@ -595,6 +595,9 @@ class TmdbResolver:
                 logger.debug("TMDB 详情拉取失败 (%s/%s): %s", tmdb_kind, tmdb_id, exc)
 
         fb = fallback_raw or {}
+        existing = self.catalog_repo.get(tmdb_id, tmdb_kind)
+        if not details and not fb and existing is not None:
+            return existing
         title = details.get("title" if is_movie else "name") or fb.get("title" if is_movie else "name") or f"TMDB {tmdb_id}"
         orig = details.get("original_title" if is_movie else "original_name") or fb.get("original_title" if is_movie else "original_name") or ""
         air = details.get("release_date" if is_movie else "first_air_date") or fb.get("release_date" if is_movie else "first_air_date") or ""
@@ -615,7 +618,6 @@ class TmdbResolver:
         safe_extra = [a for a in (extra_aliases or []) if is_valid_title_alias(a)]
         aliases = [a for a in dict.fromkeys([title, orig, *safe_extra, *alt]) if a]
         status = details.get("status") or ""
-        existing = self.catalog_repo.get(tmdb_id, tmdb_kind)
 
         seasons_meta: dict[str, Any] = {}
         if not is_movie and details:
@@ -644,6 +646,26 @@ class TmdbResolver:
                     "season": int(next_ep["season_number"]),
                     "episode": int(next_ep["episode_number"]),
                 }
+            ep_runtimes = [int(x) for x in (details.get("episode_run_time") or []) if str(x).isdigit() and int(x) > 0]
+            runtime_min = max(ep_runtimes) if ep_runtimes else 0
+            if runtime_min <= 0:
+                for ep_obj in (last_ep, next_ep):
+                    if isinstance(ep_obj, dict) and str(ep_obj.get("runtime") or "").isdigit():
+                        rv = int(ep_obj["runtime"])
+                        if rv > 0:
+                            runtime_min = rv
+                            break
+            seasons_meta["runtime_min"] = runtime_min
+            seasons_meta["first_air_date"] = str(details.get("first_air_date") or fb.get("first_air_date") or "")[:10]
+            seasons_meta["last_air_date"] = str(
+                (last_ep.get("air_date") if isinstance(last_ep, dict) else "")
+                or details.get("last_air_date")
+                or ""
+            )[:10]
+            seasons_meta["next_air_date"] = str(
+                (next_ep.get("air_date") if isinstance(next_ep, dict) else "") or ""
+            )[:10]
+            seasons_meta["origin_country"] = [str(c).upper() for c in origin_country if c]
             if int(details.get("number_of_seasons") or 0) == 1:
                 prev_meta = (existing or {}).get("seasons_meta") or {}
                 if isinstance(prev_meta, dict) and prev_meta.get("s1_episodes"):
