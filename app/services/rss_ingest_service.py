@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from dataclasses import asdict
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from app.clients.nexusphp_search import CookieExpiredError, NexusPhpSearchClient
 from app.clients.rss import (
     MIN_RSS_INTERVAL_SECONDS,
     RssClient,
@@ -43,11 +45,16 @@ def _is_stale_backfill_non_pack(
     parsed: Any,
     pub_date: str | None,
     *,
+    seeders: int = -1,
     max_age_days: int = BACKFILL_STALE_EPISODE_DAYS,
     now_utc: datetime | None = None,
 ) -> bool:
-    """Return True if a backfill-searched non-complete-pack torrent is older than max_age_days."""
+    """Return True if a backfill-searched torrent is dead (0 seeders) or stale non-pack without healthy seeders."""
+    if seeders == 0:
+        return True
     if getattr(parsed, "is_complete_pack", False):
+        return False
+    if seeders >= 2:
         return False
     raw = str(pub_date or "").strip()
     if not raw:
@@ -59,13 +66,36 @@ def _is_stale_backfill_non_pack(
         try:
             pub_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except Exception:
-            return False
+            try:
+                pub_dt = datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            except Exception:
+                return False
     if pub_dt is None:
         return False
     if pub_dt.tzinfo is None:
         pub_dt = pub_dt.replace(tzinfo=timezone.utc)
     ref = now_utc or datetime.now(timezone.utc)
     return (ref - pub_dt).total_seconds() > max_age_days * 86400.0
+
+
+def _filter_rss_search_items_by_query(items: list[Any], query: str) -> list[Any]:
+    """Keep only RSS search items relevant to query, guarding against feeds that ignore &search=."""
+    q_norm = norm_title(query)
+    if not q_norm:
+        return list(items)
+    latin_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9]{3,}", query or "")]
+    matched: list[Any] = []
+    for it in items:
+        raw_t = str(getattr(it, "title", "") or "")
+        t_norm = norm_title(raw_t)
+        if q_norm in t_norm:
+            matched.append(it)
+            continue
+        if latin_tokens:
+            low_t = raw_t.lower()
+            if all(tok in low_t for tok in latin_tokens):
+                matched.append(it)
+    return matched
 
 
 def _domain_key(url: str) -> str:
@@ -108,6 +138,7 @@ class RssIngestService:
         run_auto_download_cb: Callable[..., dict[str, Any]],
         run_rss_rules_cb: Callable[..., dict[str, Any]] | None = None,
         rss_rules_repo: RssRulesRepo | None = None,
+        nexusphp_search: NexusPhpSearchClient | None = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.feeds_repo = feeds_repo
@@ -115,6 +146,7 @@ class RssIngestService:
         self.catalog_repo = catalog_repo
         self.subs_repo = subs_repo
         self.rss_client = rss_client
+        self.nexusphp_search = nexusphp_search or NexusPhpSearchClient()
         self.tmdb_resolver = tmdb_resolver
         self.icons_dir = icons_dir
         self._run_auto_download_cb = run_auto_download_cb
@@ -199,6 +231,7 @@ class RssIngestService:
                     "pub_date": it.pub_date,
                     "download_url": it.download_url,
                     "enclosure_bytes": it.enclosure_bytes,
+                    "seeders": int(getattr(it, "seeders", -1)),
                     "parsed": {},
                     "tmdb_id": None,
                     "tmdb_kind": "",
@@ -221,7 +254,12 @@ class RssIngestService:
             )
             if parsed.media_type == "short_drama":
                 continue
-            if drop_stale_non_packs and _is_stale_backfill_non_pack(parsed, getattr(it, "pub_date", "")):
+            it_seeders = int(getattr(it, "seeders", -1))
+            if drop_stale_non_packs and _is_stale_backfill_non_pack(
+                parsed,
+                getattr(it, "pub_date", ""),
+                seeders=it_seeders,
+            ):
                 continue
             existing_pair = known_by_guid.get(it.guid_key)
             if existing_pair is not None:
@@ -255,6 +293,7 @@ class RssIngestService:
                     "pub_date": it.pub_date,
                     "download_url": it.download_url,
                     "enclosure_bytes": it.enclosure_bytes,
+                    "seeders": it_seeders,
                     "parsed": asdict(parsed),
                     "tmdb_id": tid,
                     "tmdb_kind": tkind,
@@ -414,14 +453,18 @@ class RssIngestService:
         original_title: str = "",
         force: bool = False,
         tmdb_kind: str = "tv",
+        exclude_feeds: set[str] | None = None,
+        run_auto_download: bool = True,
     ) -> dict[str, Any]:
-        """Search existing NexusPHP RSS feeds with &search=<title> (and original_title fallback) to backfill episodes."""
+        """Search chase feeds (NexusPHP Cookie HTML search when configured, else RSS &search=) to backfill episodes."""
         tid = int(tmdb_id)
         now = time.monotonic()
-        min_cd = 60.0 if force else 86400.0
-        last_ts = self._search_cooldown.get(tid)
-        if last_ts is not None and (now - last_ts) < min_cd:
-            return {"tmdb_id": tid, "skipped_cooldown": True, "fetched": 0}
+        excluded_low = {str(x).strip().lower() for x in (exclude_feeds or set()) if str(x).strip()}
+        if not excluded_low:
+            min_cd = 60.0 if force else 86400.0
+            last_ts = self._search_cooldown.get(tid)
+            if last_ts is not None and (now - last_ts) < min_cd:
+                return {"tmdb_id": tid, "skipped_cooldown": True, "fetched": 0}
 
         cat_row = self.catalog_repo.get(tid, tmdb_kind) or self.catalog_repo.get(tid, "tv")
         kw = (title or (cat_row or {}).get("title") or (cat_row or {}).get("original_title") or "").strip()
@@ -429,48 +472,108 @@ class RssIngestService:
         if not kw:
             return {"tmdb_id": tid, "skipped_cooldown": False, "fetched": 0, "reason": "缺少片名"}
 
+        queries: list[str] = []
+        seen_q: set[str] = set()
+
+        def _add_q(val: str) -> None:
+            clean = (val or "").strip()
+            if not clean or len(clean) < 2:
+                return
+            k = clean.lower()
+            if k not in seen_q:
+                seen_q.add(k)
+                queries.append(clean)
+
+        _add_q(kw)
+        _add_q(alt_kw)
+        for alias in (cat_row or {}).get("aliases") or []:
+            if len(queries) >= 3:
+                break
+            _add_q(str(alias))
+
         feeds = self.feeds_repo.list(enabled_only=True)
         fetched_total = 0
         searched_feeds = 0
         failed_feeds: list[dict[str, str]] = []
 
-        searchable_feeds = [
-            f for f in feeds if bool(f.get("for_chase", True)) and build_nexusphp_search_url(f["url"], kw)
-        ]
+        searchable_feeds: list[dict[str, Any]] = []
+        for f in feeds:
+            if not bool(f.get("for_chase", True)):
+                continue
+            if str(f.get("name") or "").strip().lower() in excluded_low:
+                continue
+            has_cookie = bool(str(f.get("site_cookie") or "").strip())
+            origin = (f.get("site_origin") or extract_site_origin(f.get("url") or "")).strip()
+            if (has_cookie and origin) or build_nexusphp_search_url(f["url"], kw):
+                searchable_feeds.append(f)
+
         for idx, feed in enumerate(searchable_feeds):
             if idx > 0:
                 time.sleep(0.8)
             proxy = self._global_proxy() if feed.get("use_proxy") else ""
-            queries = [kw]
-            if alt_kw and alt_kw.lower() != kw.lower():
-                queries.append(alt_kw)
+            cookie = str(feed.get("site_cookie") or "").strip()
+            origin = (feed.get("site_origin") or extract_site_origin(feed.get("url") or "")).strip()
             feed_ok = False
-            for q_word in queries:
-                search_url = build_nexusphp_search_url(feed["url"], q_word)
-                if not search_url:
-                    continue
-                try:
-                    items = self.rss_client.fetch_feed(search_url, feed_id=int(feed["id"]), proxy=proxy or None)
-                    feed_ok = True
-                    if items:
-                        fetched_total += self._resolve_and_store_items(
-                            feed, items, allow_api_all=True, drop_stale_non_packs=True
+
+            if cookie and origin:
+                for q_word in queries:
+                    try:
+                        items = self.nexusphp_search.search(
+                            origin,
+                            q_word,
+                            cookie=cookie,
+                            feed_id=int(feed["id"]),
+                            proxy=proxy or None,
                         )
+                        feed_ok = True
+                        if items:
+                            stored = self._resolve_and_store_items(
+                                feed, items, allow_api_all=True, drop_stale_non_packs=True
+                            )
+                            fetched_total += stored
+                            if stored > 0:
+                                break
+                    except CookieExpiredError as exc:
+                        failed_feeds.append({"feed": feed["name"], "error": str(exc)})
+                        logger.warning("站点 Cookie 补搜失效 (%s): %s", feed["name"], exc)
                         break
-                except Exception as exc:
-                    err_s = redact_rss_secrets(str(exc))
-                    failed_feeds.append({"feed": feed["name"], "error": err_s})
-                    logger.debug("RSS 缺集补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
-                    break
+                    except Exception as exc:
+                        err_s = redact_rss_secrets(str(exc))
+                        failed_feeds.append({"feed": feed["name"], "error": err_s})
+                        logger.debug("站点 Cookie 补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
+                        break
+            else:
+                for q_word in queries:
+                    search_url = build_nexusphp_search_url(feed["url"], q_word)
+                    if not search_url:
+                        continue
+                    try:
+                        raw_items = self.rss_client.fetch_feed(search_url, feed_id=int(feed["id"]), proxy=proxy or None)
+                        feed_ok = True
+                        items = _filter_rss_search_items_by_query(raw_items, q_word)
+                        if items:
+                            stored = self._resolve_and_store_items(
+                                feed, items, allow_api_all=True, drop_stale_non_packs=True
+                            )
+                            fetched_total += stored
+                            if stored > 0:
+                                break
+                    except Exception as exc:
+                        err_s = redact_rss_secrets(str(exc))
+                        failed_feeds.append({"feed": feed["name"], "error": err_s})
+                        logger.debug("RSS 缺集补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
+                        break
+
             if feed_ok:
                 searched_feeds += 1
 
-        # 0-result runs use a shorter 1h cooldown so retries aren't blocked for 24h
-        self._search_cooldown[tid] = now if fetched_total > 0 else (now - (86400.0 - 3600.0))
+        if not excluded_low:
+            # 0-result runs use a shorter 1h cooldown so retries aren't blocked for 24h
+            self._search_cooldown[tid] = now if fetched_total > 0 else (now - (86400.0 - 3600.0))
 
         dl_res = None
         sub = self.subs_repo.get(tid, tmdb_kind) or self.subs_repo.get(tid, "tv")
-        if fetched_total > 0 and sub and sub["status"] in ("active", "completed"):
+        if run_auto_download and fetched_total > 0 and sub and sub["status"] in ("active", "completed"):
             dl_res = self._run_auto_download_cb(only_tmdb=(tid, sub["tmdb_kind"]))
 
         return {

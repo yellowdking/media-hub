@@ -134,6 +134,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         gap_ignores_repo=gap_ignores_repo,
     )
     wall_service.qb_manager_service = qb_manager_service
+    qb_manager_service.wall_service = wall_service
     library_service.wall_service = wall_service
     rss_rule_service = RssRuleService(
         settings_repo=settings_repo,

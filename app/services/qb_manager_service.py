@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.clients.qbittorrent import QbClientPool
+from app.clients.qbittorrent import QbClientPool, is_url_jwt_expired
 from app.db.repositories import DownloadsRepo, PendingIdentRepo, QbRepo, RssRulesRepo, SettingsRepo
 from app.domain.delete_rule_matcher import (
     evaluate_delete_rule_on_torrent,
@@ -18,6 +18,7 @@ from app.domain.delete_rule_matcher import (
 from app.domain.models import norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import has_tmdb_tag
+from app.domain.spec import build_spec_profile, map_and_normalize_episode, match_candidate_to_subscription
 from app.domain.target_scope import (
     check_disk_space_ok,
     is_torrent_in_chase_scope,
@@ -31,6 +32,11 @@ logger = logging.getLogger(__name__)
 TZ_UTC8 = timezone(timedelta(hours=8))
 SEEDING_STATES = {"uploading", "stalledUP", "queuedUP", "forcedUP", "checkingUP"}
 _STOPPED_STATES = {"stoppedDL", "pausedDL", "stoppedUP", "pausedUP"}
+_ACTIVE_DL_STATES = {"downloading", "stalledDL", "metaDL", "forcedDL"}
+SLOW_FAILOVER_SECONDS = 1800.0
+SLOW_SPEED_THRESHOLD_BPS = 50 * 1024
+HEALTHY_SPEED_THRESHOLD_BPS = 100 * 1024
+SLOW_MAX_PROGRESS = 0.85
 _DEAD_TRACKER_RE = re.compile(
     r"torrent\s+not\s+exists?|torrent\s+does\s+not\s+exist|torrent\s+not\s+found"
     r"|unregistered\s+torrent|torrent\s+(?:is\s+)?(?:not\s+registered|unregistered|deleted|has\s+been\s+deleted|banned)"
@@ -77,6 +83,7 @@ class QbManagerService:
         renamer_service: Any = None,
         rss_rules_repo: RssRulesRepo | None = None,
         emby_repo: Any = None,
+        wall_service: Any = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.qb_repo = qb_repo
@@ -87,8 +94,11 @@ class QbManagerService:
         self.renamer_service = renamer_service
         self.rss_rules_repo = rss_rules_repo
         self.emby_repo = emby_repo
+        self.wall_service = wall_service
         self._checked_hashes: set[str] = set()
         self._delete_match_since: dict[tuple[int, str, str], float] = {}
+        self._slow_dl_since: dict[str, tuple[float, float]] = {}
+        self._failover_search_ts: dict[tuple[int, str], float] = {}
         self._cycle_lock = threading.Lock()
         self.last_tracker_errors: dict[str, str] = {}
         self.last_disk_warning: str = ""
@@ -223,8 +233,18 @@ class QbManagerService:
                 report["clients"][name] = {"error": str(exc)}
                 continue
 
-            c_stats = {"torrents": len(torrents), "started": 0, "held": 0, "paused": 0, "moved": 0, "cleaned_dead": 0, "cleaned_rules": 0}
+            c_stats = {
+                "torrents": len(torrents),
+                "started": 0,
+                "held": 0,
+                "paused": 0,
+                "moved": 0,
+                "cleaned_dead": 0,
+                "cleaned_rules": 0,
+                "failover": 0,
+            }
             deleted_hashes: set[str] = set()
+            active_slow_keys: set[str] = set()
             del_rules = [
                 dr
                 for dr in self.qb_repo.list_delete_rules(enabled_only=True)
@@ -382,6 +402,20 @@ class QbManagerService:
                 if not rule and not in_chase:
                     continue
 
+                if in_chase and self._handle_slow_failover(
+                    client_cfg=client_cfg,
+                    client_name=name,
+                    torrent=t,
+                    category=cat,
+                    now_ts=now_ts,
+                    dry_run=dry_run or bool(mode_cfg.get("auto_download_dry_run", True)),
+                    c_stats=c_stats,
+                    actions=report["actions"],
+                    deleted_hashes=deleted_hashes,
+                    active_slow_keys=active_slow_keys,
+                ):
+                    continue
+
                 delay_h = float(rule.get("delay_start_hours") or 0)
                 should_check_start = (
                     float(t.progress) < 1.0
@@ -514,6 +548,9 @@ class QbManagerService:
                                 "dry_run": dry_run,
                             }
                         )
+
+            for stale_sk in [k for k in self._slow_dl_since if k.startswith(f"{name}:") and k not in active_slow_keys]:
+                self._slow_dl_since.pop(stale_sk, None)
 
             if not dry_run and self.downloads_repo is not None and hasattr(self.downloads_repo, "mark_completed_by_hashes"):
                 done_hashes = [
@@ -704,3 +741,203 @@ class QbManagerService:
             self.qb_repo.upsert_seeding_state(
                 state_key, client_name, h, elapsed, target_min if seed_mode == "random" else None, now_ts
             )
+
+    def _find_failover_alternative(self, dl_rec: dict[str, Any]) -> dict[str, Any] | None:
+        """Return a viable faster/alternative RSS candidate covering the stalled download record, or None."""
+        ws = self.wall_service
+        if ws is None:
+            return None
+        tid = dl_rec.get("tmdb_id")
+        if not tid:
+            return None
+        tid_int = int(tid)
+        tkind = str(dl_rec.get("tmdb_kind") or "tv")
+        sub = ws.subs_repo.get(tid_int, tkind)
+        if not sub or sub.get("status") not in ("active", "completed"):
+            return None
+
+        old_raw = str(dl_rec.get("raw_title") or "").strip()
+        old_site = str(dl_rec.get("site_name") or "").strip().lower()
+        target_season = int(dl_rec.get("season") or 1)
+        target_eps = {int(x) for x in (dl_rec.get("episodes") or []) if int(x) != 0}
+
+        cat_row = ws.catalog_repo.get(tid_int, tkind)
+        offset_rules = ws.renamer_repo.list_rules(enabled_only=True)
+        items = ws.rss_items_repo.list_for_tmdb(tid_int, tkind)
+        planner = ws.planner
+
+        best_row: dict[str, Any] | None = None
+        best_rank: tuple[int, int, int, int] = (-1, -1, -1, -1)
+        for row in items:
+            raw_title = str(row.get("raw_title") or "").strip()
+            if not raw_title or raw_title == old_raw:
+                continue
+            if is_url_jwt_expired(str(row.get("download_url") or "")):
+                continue
+            seeders = int(row.get("seeders", -1) if row.get("seeders") is not None else -1)
+            if seeders == 0:
+                continue
+            if planner.is_slow_candidate(row):
+                continue
+            if planner._has_already_pushed(raw_title, guid_key=str(row.get("guid_key") or "")):
+                continue
+
+            cand_site = str(row.get("feed_name") or "").strip().lower()
+            is_other_site = (not old_site) or (cand_site != old_site)
+            if not is_other_site and seeders < 2:
+                continue
+
+            parsed = parse_torrent_title(
+                raw_title,
+                site_name=str(row.get("feed_name") or ""),
+                rss_category=str(row.get("rss_category") or ""),
+                enclosure_bytes=int(row.get("enclosure_bytes") or 0),
+            )
+            sp = build_spec_profile(parsed, str(sub.get("category") or "tv"))
+            ml = match_candidate_to_subscription(sp, sub)
+            if ml <= 0:
+                continue
+
+            covers = False
+            if tkind == "movie":
+                covers = True
+            else:
+                raw_s = int(parsed.season or 1)
+                if parsed.is_complete_pack:
+                    ms, _ = map_and_normalize_episode(
+                        [parsed.main_title, raw_title],
+                        raw_s,
+                        1,
+                        offset_rules,
+                        tmdb_id=tid_int,
+                        cat_row=cat_row,
+                    )
+                    covers = ms == target_season
+                elif parsed.episodes:
+                    for ep_raw in parsed.episodes:
+                        ms, me = map_and_normalize_episode(
+                            [parsed.main_title, raw_title],
+                            raw_s,
+                            int(ep_raw),
+                            offset_rules,
+                            tmdb_id=tid_int,
+                            cat_row=cat_row,
+                        )
+                        if ms == target_season and (not target_eps or -1 in target_eps or me in target_eps):
+                            covers = True
+                            break
+            if not covers:
+                continue
+
+            rank = (int(is_other_site), ml, sp.tier, max(0, seeders))
+            if rank > best_rank:
+                best_rank = rank
+                best_row = row
+        return best_row
+
+    def _handle_slow_failover(
+        self,
+        *,
+        client_cfg: dict[str, Any],
+        client_name: str,
+        torrent: Any,
+        category: str,
+        now_ts: float,
+        dry_run: bool,
+        c_stats: dict[str, Any],
+        actions: list[dict[str, Any]],
+        deleted_hashes: set[str],
+        active_slow_keys: set[str],
+    ) -> bool:
+        """Detect chase torrents stalled/slow for >=30m and switch to an alternative site when available."""
+        if self.downloads_repo is None or self.wall_service is None:
+            return False
+        t_hash = str(getattr(torrent, "hash", "") or "")
+        t_state = str(getattr(torrent, "state", "") or "")
+        prog = float(getattr(torrent, "progress", 0.0) or 0.0)
+        if not t_hash or t_state not in _ACTIVE_DL_STATES or prog >= SLOW_MAX_PROGRESS:
+            return False
+
+        slow_key = f"{client_name}:{t_hash.lower()}"
+        dlspeed = int(getattr(torrent, "dlspeed", 0) or 0)
+        if dlspeed >= HEALTHY_SPEED_THRESHOLD_BPS:
+            self._slow_dl_since.pop(slow_key, None)
+            return False
+
+        dl_rec = self.downloads_repo.find_by_hash(t_hash)
+        if not dl_rec or dl_rec.get("status") != "pushed" or not dl_rec.get("tmdb_id"):
+            return False
+
+        active_slow_keys.add(slow_key)
+        prev = self._slow_dl_since.get(slow_key)
+        if prev is None:
+            if dlspeed < SLOW_SPEED_THRESHOLD_BPS:
+                self._slow_dl_since[slow_key] = (now_ts, prog)
+            return False
+
+        first_slow_ts, ref_prog = prev
+        if prog > ref_prog + 0.01:
+            if dlspeed < SLOW_SPEED_THRESHOLD_BPS:
+                self._slow_dl_since[slow_key] = (now_ts, prog)
+            else:
+                self._slow_dl_since.pop(slow_key, None)
+            return False
+
+        if (now_ts - first_slow_ts) < SLOW_FAILOVER_SECONDS:
+            return False
+
+        tid = int(dl_rec["tmdb_id"])
+        tkind = str(dl_rec.get("tmdb_kind") or "tv")
+        old_site = str(dl_rec.get("site_name") or "").strip()
+        old_raw = str(dl_rec.get("raw_title") or "").strip()
+
+        alt = self._find_failover_alternative(dl_rec)
+        if alt is None:
+            last_s = self._failover_search_ts.get((tid, tkind), 0.0)
+            if (now_ts - last_s) >= SLOW_FAILOVER_SECONDS:
+                self._failover_search_ts[(tid, tkind)] = now_ts
+                try:
+                    self.wall_service.rss_ingest.search_missing_via_rss(
+                        tid,
+                        title=str(dl_rec.get("title") or ""),
+                        force=True,
+                        tmdb_kind=tkind,
+                        exclude_feeds={old_site} if old_site else None,
+                        run_auto_download=False,
+                    )
+                    alt = self._find_failover_alternative(dl_rec)
+                except Exception as exc:
+                    logger.debug("慢种跨站补搜失败 (tmdb=%s): %s", tid, exc)
+
+        if alt is None:
+            return False
+
+        alt_site = str(alt.get("feed_name") or "").strip()
+        if not dry_run:
+            self.wall_service.planner.mark_slow_candidate(raw_title=old_raw)
+            self.downloads_repo.update(int(dl_rec["id"]), {"status": "failed", "cleanup_status": "cleaned"})
+            self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=True)
+            self.qb_repo.delete_seeding_state(f"{client_name}:{t_hash}")
+            if self.pending_ident_repo:
+                self.pending_ident_repo.dismiss_by_hash(t_hash)
+            deleted_hashes.add(t_hash)
+            self._slow_dl_since.pop(slow_key, None)
+            self.wall_service.planner.invalidate_qb_inventory()
+            try:
+                self.wall_service.run_auto_download(only_tmdb=(tid, tkind))
+            except Exception as exc:
+                logger.warning("慢种切站后重新推送失败 (tmdb=%s): %s", tid, exc)
+
+        c_stats["failover"] = int(c_stats.get("failover", 0)) + 1
+        actions.append(
+            {
+                "client": client_name,
+                "action": "slow_failover",
+                "category": category,
+                "name": str(getattr(torrent, "name", "") or "")[:80],
+                "old_site": old_site,
+                "alt_site": alt_site,
+                "dry_run": dry_run,
+            }
+        )
+        return not dry_run

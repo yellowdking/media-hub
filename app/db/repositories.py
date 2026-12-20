@@ -87,6 +87,7 @@ class FeedsRepo:
         interval_seconds: int = 600,
         use_proxy: bool = False,
         for_chase: bool = True,
+        site_cookie: str = "",
     ) -> dict[str, Any]:
         if interval_seconds < 300:
             raise ValueError("RSS 刷新间隔不能低于 300 秒")
@@ -95,10 +96,21 @@ class FeedsRepo:
             cur = conn.execute(
                 """
                 INSERT INTO rss_feeds(
-                    name, url, site_origin, icon_path, enabled, interval_seconds, use_proxy, for_chase, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    name, url, site_origin, icon_path, enabled, interval_seconds, use_proxy, for_chase, site_cookie, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name, url, site_origin, icon_path, int(enabled), interval_seconds, int(use_proxy), int(for_chase), now),
+                (
+                    name,
+                    url,
+                    site_origin,
+                    icon_path,
+                    int(enabled),
+                    interval_seconds,
+                    int(use_proxy),
+                    int(for_chase),
+                    (site_cookie or "").strip().removeprefix("Cookie:").removeprefix("cookie:").replace("\r", "").replace("\n", "").strip(),
+                    now,
+                ),
             )
             fid = int(cur.lastrowid)
         return self.get(fid)  # type: ignore[return-value]
@@ -106,10 +118,25 @@ class FeedsRepo:
     def update(self, feed_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
         if "interval_seconds" in fields and int(fields["interval_seconds"]) < 300:
             raise ValueError("RSS 刷新间隔不能低于 300 秒")
-        allowed = {"name", "url", "site_origin", "icon_path", "enabled", "interval_seconds", "use_proxy", "for_chase"}
+        allowed = {
+            "name",
+            "url",
+            "site_origin",
+            "icon_path",
+            "enabled",
+            "interval_seconds",
+            "use_proxy",
+            "for_chase",
+            "site_cookie",
+        }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if "url" in updates and not str(updates["url"]).strip():
             updates.pop("url")
+        if "site_cookie" in updates:
+            sc = str(updates["site_cookie"] or "").strip()
+            if sc.lower().startswith("cookie:"):
+                sc = sc[7:].strip()
+            updates["site_cookie"] = sc.replace("\r", "").replace("\n", "").strip()
         if not updates:
             return self.get(feed_id)
         for bk in ("enabled", "use_proxy", "for_chase"):
@@ -507,12 +534,14 @@ class RssItemsRepo:
         now = utc_now_iso()
         with self.db.transaction() as conn:
             for e in entries:
+                raw_seeders = e.get("seeders", -1)
+                seeders_val = int(raw_seeders) if raw_seeders is not None else -1
                 conn.execute(
                     """
                     INSERT INTO rss_items(
                         guid_key, feed_id, feed_name, raw_title, rss_category, pub_date,
-                        download_url, enclosure_bytes, parsed_json, tmdb_id, tmdb_kind, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        download_url, enclosure_bytes, seeders, parsed_json, tmdb_id, tmdb_kind, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(guid_key) DO UPDATE SET
                         feed_name = excluded.feed_name,
                         raw_title = excluded.raw_title,
@@ -520,6 +549,7 @@ class RssItemsRepo:
                         pub_date = excluded.pub_date,
                         download_url = excluded.download_url,
                         enclosure_bytes = excluded.enclosure_bytes,
+                        seeders = CASE WHEN excluded.seeders >= 0 THEN excluded.seeders ELSE rss_items.seeders END,
                         parsed_json = excluded.parsed_json,
                         tmdb_id = COALESCE(excluded.tmdb_id, rss_items.tmdb_id),
                         tmdb_kind = COALESCE(NULLIF(excluded.tmdb_kind, ''), rss_items.tmdb_kind),
@@ -534,6 +564,7 @@ class RssItemsRepo:
                         e.get("pub_date", ""),
                         e.get("download_url", ""),
                         int(e.get("enclosure_bytes", 0) or 0),
+                        seeders_val,
                         json.dumps(e.get("parsed") or {}, ensure_ascii=False),
                         e.get("tmdb_id"),
                         e.get("tmdb_kind", ""),
@@ -606,6 +637,16 @@ class RssItemsRepo:
                 (int(tmdb_id), tmdb_kind),
             ).fetchall()
         return [str(r["raw_title"]) for r in rows if r["raw_title"]]
+
+    def list_for_tmdb(self, tmdb_id: int, tmdb_kind: str = "tv") -> list[dict[str, Any]]:
+        with self.db.transaction() as conn:
+            rows = _rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM rss_items WHERE tmdb_id = ? AND tmdb_kind = ? ORDER BY fetched_at DESC, rowid DESC",
+                    (int(tmdb_id), tmdb_kind),
+                ).fetchall()
+            )
+        return [self._hydrate(r) for r in rows]
 
     def bind_tmdb_for_guid_keys(self, guid_keys: list[str], tmdb_id: int, tmdb_kind: str) -> int:
         if not guid_keys:

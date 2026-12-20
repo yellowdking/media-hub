@@ -156,6 +156,8 @@ class MediaWallService:
         original_title: str = "",
         force: bool = False,
         tmdb_kind: str = "tv",
+        exclude_feeds: set[str] | None = None,
+        run_auto_download: bool = True,
     ) -> dict[str, Any]:
         return self.rss_ingest.search_missing_via_rss(
             tmdb_id,
@@ -163,6 +165,8 @@ class MediaWallService:
             original_title=original_title,
             force=force,
             tmdb_kind=tmdb_kind,
+            exclude_feeds=exclude_feeds,
+            run_auto_download=run_auto_download,
         )
 
     @staticmethod

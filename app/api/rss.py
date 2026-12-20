@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from app.clients.nexusphp_search import CookieExpiredError
 from app.clients.rss import RssCooldownError, build_fallback_svg_icon, extract_site_origin, redact_rss_secrets
 from app.domain.parser import parse_torrent_title
 from app.domain.rss_rule_matcher import validate_rss_rule_patterns
@@ -23,6 +24,7 @@ class FeedCreateReq(BaseModel):
     interval_seconds: int = 600
     use_proxy: bool = False
     for_chase: bool = True
+    site_cookie: str = Field(default="", max_length=8192)
 
 
 class FeedUpdateReq(BaseModel):
@@ -32,6 +34,11 @@ class FeedUpdateReq(BaseModel):
     interval_seconds: int | None = None
     use_proxy: bool | None = None
     for_chase: bool | None = None
+    site_cookie: str | None = Field(default=None, max_length=8192)
+
+
+class FeedTestSearchReq(BaseModel):
+    keyword: str = Field(default="1080p", max_length=120)
 
 
 class RssRuleCreateReq(BaseModel):
@@ -97,7 +104,8 @@ def _validate_feed_inputs(*, name: str | None = None, url: str | None = None) ->
 
 
 def _public_feed(f: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in f.items() if k != "url"}
+    out = {k: v for k, v in f.items() if k not in ("url", "site_cookie")}
+    out["has_cookie"] = bool(str(f.get("site_cookie") or "").strip())
     if out.get("last_error"):
         out["last_error"] = redact_rss_secrets(str(out["last_error"]))
     icon_path = (f.get("icon_path") or "").strip()
@@ -143,6 +151,7 @@ def create_feed(payload: FeedCreateReq, request: Request) -> dict[str, Any]:
             interval_seconds=payload.interval_seconds,
             use_proxy=payload.use_proxy,
             for_chase=payload.for_chase,
+            site_cookie=payload.site_cookie.strip(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -235,6 +244,46 @@ def refresh_feed_icon(feed_id: int, request: Request) -> dict[str, Any]:
     fresh = c.feeds_repo.get(feed_id) or feed
     saved = c.wall_service.ensure_feed_icon(fresh)
     return {"ok": bool(saved), "has_icon": bool(saved)}
+
+
+@router.post("/feeds/{feed_id}/test-search")
+def test_feed_cookie_search(
+    feed_id: int,
+    request: Request,
+    payload: FeedTestSearchReq | None = None,
+) -> dict[str, Any]:
+    c = request.app.state.container
+    feed = c.feeds_repo.get(feed_id)
+    if not feed:
+        raise HTTPException(status_code=404, detail="RSS 源不存在")
+    cookie = str(feed.get("site_cookie") or "").strip()
+    if not cookie:
+        raise HTTPException(status_code=400, detail="未配置 Cookie")
+    origin = (feed.get("site_origin") or extract_site_origin(feed.get("url") or "")).strip()
+    if not origin:
+        raise HTTPException(status_code=400, detail="站点地址无效")
+    kw = (payload.keyword if payload else "1080p").strip() or "1080p"
+    proxy = (c.settings_repo.get("proxy").get("url") or "").strip() if feed.get("use_proxy") else ""
+    try:
+        items = c.wall_service.rss_ingest.nexusphp_search.search(
+            origin,
+            kw,
+            cookie=cookie,
+            feed_id=feed_id,
+            proxy=proxy or None,
+            limit=10,
+        )
+    except CookieExpiredError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"测试失败: {redact_rss_secrets(str(exc))}") from exc
+    live_cnt = sum(1 for it in items if int(getattr(it, "seeders", -1)) != 0)
+    return {
+        "ok": True,
+        "count": len(items),
+        "live_count": live_cnt,
+        "sample": items[0].title[:80] if items else "",
+    }
 
 
 @router.post("/feeds/{feed_id}/poll")

@@ -59,6 +59,8 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(schema_sql)
             self._ensure_column(conn, "rss_feeds", "for_chase", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "rss_feeds", "site_cookie", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "rss_items", "seeders", "INTEGER NOT NULL DEFAULT -1")
             self._ensure_column(conn, "subscriptions", "only_new", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "subscriptions", "exclude_tags_json", "TEXT DEFAULT NULL")
             self._ensure_column(conn, "subscriptions", "anchor_season", "INTEGER NOT NULL DEFAULT 0")

@@ -140,19 +140,39 @@ def _check_expired_url_jwt(url: str, skew_seconds: int = 60) -> None:
         raise PermanentTorrentError("种子下载链接签名已过期")
 
 
-def download_torrent_bytes(url: str, *, proxy: str = "", timeout: float = 20.0) -> bytes:
+def download_torrent_bytes(
+    url: str,
+    *,
+    proxy: str = "",
+    cookie: str = "",
+    timeout: float = 20.0,
+) -> bytes:
     """Download .torrent file bytes locally so InfoHash is known before pushing to qBittorrent."""
     if not url:
         raise PermanentTorrentError("种子下载链接为空")
     _check_expired_url_jwt(url)
-    cache_key = f"{proxy}|{url}"
+    clean_cookie = (cookie or "").strip()
+    if clean_cookie.lower().startswith("cookie:"):
+        clean_cookie = clean_cookie[7:].strip()
+    clean_cookie = clean_cookie.replace("\r", "").replace("\n", "").strip()
+    cookie_sig = hashlib.sha1(clean_cookie.encode("utf-8")).hexdigest()[:12] if clean_cookie else ""
+    cache_key = f"{proxy}|{cookie_sig}|{url}"
     now = time.monotonic()
     with _TORRENT_CACHE_LOCK:
         hit = _TORRENT_BYTES_CACHE.get(cache_key)
         if hit and (now - hit[0]) < _TORRENT_BYTES_TTL_SEC:
             return hit[1]
 
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; media-hub/1.0)"}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            if clean_cookie
+            else "Mozilla/5.0 (compatible; media-hub/1.0)"
+        )
+    }
+    if clean_cookie:
+        headers["Cookie"] = clean_cookie
     with httpx.Client(timeout=timeout, follow_redirects=True, proxy=proxy or None, trust_env=False) as client:
         resp = client.get(url, headers=headers)
         if resp.status_code in _PERMANENT_HTTP_CODES:
@@ -170,6 +190,8 @@ def download_torrent_bytes(url: str, *, proxy: str = "", timeout: float = 20.0) 
 
     head = data[:512].decode("utf-8", errors="ignore").lower()
     if any(marker in head for marker in _DEAD_LINK_MARKERS):
+        if clean_cookie and any(m in head for m in ("login.php", "takelogin", "<html", "<!doctype")):
+            raise PermanentTorrentError("站点 Cookie 已失效或种子链接不可用")
         raise PermanentTorrentError("种子下载链接已失效或过期")
     raise RuntimeError("下载响应非有效种子文件")
 
@@ -265,6 +287,7 @@ class QbClientPool:
         urls: str = "",
         torrent_bytes: bytes | None = None,
         proxy: str = "",
+        cookie: str = "",
         fetch_url: bool = True,
         category: str = "",
         save_path: str = "",
@@ -279,7 +302,7 @@ class QbClientPool:
         if torrent_bytes is None and fetch_url and urls.lower().startswith(("http://", "https://")):
             # Ensure local qBittorrent is reachable BEFORE hitting PT tracker download endpoints
             self._get_or_connect(cfg)
-            torrent_bytes = download_torrent_bytes(urls, proxy=proxy)
+            torrent_bytes = download_torrent_bytes(urls, proxy=proxy, cookie=cookie)
 
         expected_hashes = extract_torrent_info_hashes(torrent_bytes) if torrent_bytes else set()
         if not expected_hashes and urls:

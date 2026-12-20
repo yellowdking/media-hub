@@ -54,6 +54,7 @@ class RssItem:
     pub_date: str
     download_url: str
     enclosure_bytes: int
+    seeders: int = -1
 
 
 def extract_site_origin(url: str) -> str:

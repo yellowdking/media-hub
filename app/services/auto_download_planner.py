@@ -53,6 +53,29 @@ _PAUSED_DL_STATES = {"stoppedDL", "pausedDL"}
 _FAILED_RETRY_COOLDOWN_SEC = 900.0
 _MAX_FAILED_RETRIES = 3
 _TMDB_SEASON_TTL_SEC = 43200.0
+_SLOW_CANDIDATE_TTL_SEC = 86400.0
+
+
+def _seeder_rank(row: dict[str, Any]) -> int:
+    """Rank known seeder health: >=5 healthy (2), unknown RSS or 2..4 (1), single seeder (0)."""
+    raw = row.get("seeders", -1)
+    try:
+        cnt = int(raw) if raw is not None else -1
+    except (TypeError, ValueError):
+        cnt = -1
+    if cnt >= 5:
+        return 2
+    if cnt >= 2 or cnt < 0:
+        return 1
+    return 0
+
+
+def _seeder_count(row: dict[str, Any]) -> int:
+    raw = row.get("seeders", -1)
+    try:
+        return int(raw) if raw is not None else -1
+    except (TypeError, ValueError):
+        return -1
 
 
 def _site_key(url: str) -> str:
@@ -140,7 +163,47 @@ class AutoDownloadPlanner:
         self._qb_part_inv: dict[tuple[int, str, int, int, str], dict[str, Any]] = {}
         self._qb_show_status: dict[tuple[int, str], dict[str, Any]] = {}
         self._failed_guids: dict[str, tuple[int, float]] = {}
+        self._slow_guids: dict[str, float] = {}
+        self._slow_titles: dict[str, float] = {}
         self.same_site_push_delay: float = 1.5
+
+    def invalidate_qb_inventory(self) -> None:
+        with self._inv_lock:
+            self._qb_inv_loaded = False
+            self._qb_inv_ts = 0.0
+
+    def mark_slow_candidate(
+        self,
+        *,
+        raw_title: str = "",
+        guid_key: str = "",
+        ttl_seconds: float = _SLOW_CANDIDATE_TTL_SEC,
+    ) -> None:
+        exp = time.monotonic() + max(60.0, float(ttl_seconds))
+        gk = (guid_key or "").strip()
+        rt = (raw_title or "").strip()
+        if gk:
+            self._slow_guids[gk] = exp
+        if rt:
+            self._slow_titles[rt] = exp
+
+    def is_slow_candidate(self, row: dict[str, Any], *, now_mono: float | None = None) -> bool:
+        now = time.monotonic() if now_mono is None else now_mono
+        gk = str(row.get("guid_key") or "").strip()
+        if gk:
+            exp = self._slow_guids.get(gk)
+            if exp is not None:
+                if now < exp:
+                    return True
+                self._slow_guids.pop(gk, None)
+        rt = str(row.get("raw_title") or "").strip()
+        if rt:
+            exp = self._slow_titles.get(rt)
+            if exp is not None:
+                if now < exp:
+                    return True
+                self._slow_titles.pop(rt, None)
+        return False
 
     def _global_proxy(self) -> str:
         return (self.settings_repo.get("proxy").get("url") or "").strip()
@@ -649,6 +712,7 @@ class AutoDownloadPlanner:
                 )
             feed = self.feeds_repo.get(int(row["feed_id"])) if row.get("feed_id") else None
             dl_proxy = self._global_proxy() if (feed and feed.get("use_proxy")) else ""
+            dl_cookie = str((feed or {}).get("site_cookie") or "").strip()
             dl_url = str(row["download_url"])
             dom = _site_key((feed or {}).get("url") or dl_url) if dl_url.lower().startswith(("http://", "https://")) else ""
             if dom and site_last_push is not None and self.same_site_push_delay > 0:
@@ -658,14 +722,16 @@ class AutoDownloadPlanner:
                     time.sleep(min(wait_s, 2.0))
             if dom and site_last_push is not None:
                 site_last_push[dom] = time.monotonic()
-            torrent_hash = self.qb_pool.add_torrent(
-                qb_cfg,
-                urls=dl_url,
-                proxy=dl_proxy,
-                category=category,
-                save_path=save_path,
-                is_paused=True if (uncertain or not disk_ok) else add_paused,
-            )
+            add_kwargs: dict[str, Any] = {
+                "urls": dl_url,
+                "proxy": dl_proxy,
+                "category": category,
+                "save_path": save_path,
+                "is_paused": True if (uncertain or not disk_ok) else add_paused,
+            }
+            if dl_cookie:
+                add_kwargs["cookie"] = dl_cookie
+            torrent_hash = self.qb_pool.add_torrent(qb_cfg, **add_kwargs)
             if not torrent_hash:
                 raise RuntimeError("推送种子到 qBittorrent 未返回有效 Hash")
             if (uncertain or add_paused or not disk_ok) and not uncertain:
@@ -1195,6 +1261,8 @@ class AutoDownloadPlanner:
                         fail_cnt, fail_ts = self._failed_guids[row_gk]
                         if fail_cnt >= _MAX_FAILED_RETRIES or (now_mono - fail_ts) < _FAILED_RETRY_COOLDOWN_SEC:
                             continue
+                    if _seeder_count(row) == 0 or self.is_slow_candidate(row, now_mono=now_mono):
+                        continue
                     ml = match_candidate_to_subscription(sp, sub)
                     if ml == 0:
                         continue
@@ -1370,7 +1438,18 @@ class AutoDownloadPlanner:
 
                 for ms in sorted(pack_buckets):
                     cands = pack_buckets[ms]
-                    cands.sort(key=lambda x: (x[0], x[3].tier, int(x[3].is_hfr), x[3].score, x[6]), reverse=True)
+                    cands.sort(
+                        key=lambda x: (
+                            x[0],
+                            x[3].tier,
+                            int(x[3].is_hfr),
+                            _seeder_rank(x[1]),
+                            x[3].score,
+                            x[6],
+                            max(0, _seeder_count(x[1])),
+                        ),
+                        reverse=True,
+                    )
                     best_pack = cands[0]
                     pml, prow, pparsed, psp, peps, exact_cnt, eff_pack_gb = best_pack
                     if exact_cnt and eff_pack_gb > 0:
@@ -1564,7 +1643,18 @@ class AutoDownloadPlanner:
                 for (ms, me, ep_part), cands in ep_buckets.items():
                     if ms in covered_seasons or (ms, me, ep_part) in covered_episodes:
                         continue
-                    cands.sort(key=lambda x: (x[0], x[3].tier, int(x[3].is_hfr), x[3].score, x[2].per_episode_gb), reverse=True)
+                    cands.sort(
+                        key=lambda x: (
+                            x[0],
+                            x[3].tier,
+                            int(x[3].is_hfr),
+                            _seeder_rank(x[1]),
+                            x[3].score,
+                            x[2].per_episode_gb,
+                            max(0, _seeder_count(x[1])),
+                        ),
+                        reverse=True,
+                    )
                     best_ml, best_row, best_parsed, best_sp = cands[0]
 
                     if (

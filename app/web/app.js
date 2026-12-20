@@ -1606,7 +1606,7 @@ async function renderRssView() {
     const cards = feeds.map((f) => {
       const stCls = f.last_status === "ok" ? "tag-ok" : f.last_status === "error" ? "tag-err" : "";
       const stTxt = f.last_status === "ok" ? `ok · ${f.last_item_count}` : (f.last_status || "未抓取");
-      const subTxt = `${f.interval_seconds}s${f.rule_count ? ` · 规则 ${f.rule_count}` : ""}`;
+      const subTxt = `${f.interval_seconds}s${f.has_cookie ? " · Cookie" : ""}${f.rule_count ? ` · 规则 ${f.rule_count}` : ""}`;
       return `
         <div class="rss-card">
           <div class="rss-card-head">
@@ -1726,12 +1726,14 @@ function openFeedDrawer(feedId) {
   openDrawer(f ? "编辑订阅源" : "新增订阅源", `
     <label class="field"><span class="field-lbl">站点名称</span><input id="mfName" value="${esc(f?.name || "")}" /></label>
     <label class="field"><span class="field-lbl">RSS 链接${f ? "（留空保持不变）" : ""}</span><input id="mfUrl" placeholder="https://..." /></label>
+    <label class="field"><span class="field-lbl">站点 Cookie${f?.has_cookie ? "（已配置，留空保持不变）" : "（可选）"}</span><input type="password" id="mfCookie" placeholder="可选" autocomplete="off" /></label>
     <label class="field"><span class="field-lbl">刷新时间（秒，最小 300）</span><input type="number" min="300" id="mfInt" value="${f?.interval_seconds || 600}" /></label>
     <div class="switch-row"><span>参与追更</span>${switchHtml('id="mfForChase"', f ? f.for_chase !== false : true)}</div>
     <div class="switch-row"><span>走全局代理</span>${switchHtml('id="mfProxy"', f ? !!f.use_proxy : true)}</div>
     <div class="switch-row" style="margin-bottom:14px"><span>启用</span>${switchHtml('id="mfEnabled"', f ? !!f.enabled : true)}</div>
     <div class="row">
       <button class="btn btn-primary" onclick="saveFeedDrawer(${feedId ?? "null"})">保存</button>
+      ${f?.has_cookie ? `<button class="btn" onclick="testFeedSearch(${f.id})">测试搜索</button><button class="btn btn-danger" onclick="clearFeedCookie(${f.id})">清除Cookie</button>` : ""}
       ${f ? `<button class="btn" onclick="refreshFeedIcon(${f.id})">重抓图标</button>` : ""}
     </div>
   `);
@@ -1747,8 +1749,26 @@ async function saveFeedDrawer(feedId) {
   };
   const url = document.getElementById("mfUrl").value.trim();
   if (url) payload.url = url;
+  const cookie = document.getElementById("mfCookie").value.trim();
+  if (cookie) payload.site_cookie = cookie;
   if (feedId) await api(`/api/rss/feeds/${feedId}`, { method: "PATCH", body: JSON.stringify(payload) });
   else await api("/api/rss/feeds", { method: "POST", body: JSON.stringify(payload) });
+  closeDrawer();
+  renderRssView();
+}
+
+async function testFeedSearch(id) {
+  try {
+    const r = await api(`/api/rss/feeds/${id}/test-search`, { method: "POST", body: JSON.stringify({}) });
+    toast(`命中 ${r.count} 条（有种 ${r.live_count}）`);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function clearFeedCookie(id) {
+  await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ site_cookie: "" }) });
+  toast("已清除 Cookie");
   closeDrawer();
   renderRssView();
 }
