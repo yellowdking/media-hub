@@ -59,6 +59,10 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(schema_sql)
             self._ensure_column(conn, "rss_feeds", "for_chase", "INTEGER NOT NULL DEFAULT 1")
+            feed_cols_before = {str(r["name"]) for r in conn.execute("PRAGMA table_info(rss_feeds)").fetchall()}
+            if "for_backfill" not in feed_cols_before:
+                conn.execute("ALTER TABLE rss_feeds ADD COLUMN for_backfill INTEGER NOT NULL DEFAULT 1")
+                conn.execute("UPDATE rss_feeds SET for_backfill = for_chase")
             self._ensure_column(conn, "rss_feeds", "site_cookie", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "rss_items", "seeders", "INTEGER NOT NULL DEFAULT -1")
             self._ensure_column(conn, "subscriptions", "only_new", "INTEGER NOT NULL DEFAULT 0")

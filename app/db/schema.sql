@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS rss_feeds (
     interval_seconds INTEGER NOT NULL DEFAULT 600 CHECK(interval_seconds >= 300),
     use_proxy INTEGER NOT NULL DEFAULT 0,
     for_chase INTEGER NOT NULL DEFAULT 1,
+    for_backfill INTEGER NOT NULL DEFAULT 1,
     site_cookie TEXT NOT NULL DEFAULT '',
     last_fetched_at TEXT,
     last_status TEXT NOT NULL DEFAULT '',

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from app.clients.mteam_search import is_mteam_site
 from app.clients.nexusphp_search import CookieExpiredError
 from app.clients.rss import RssCooldownError, build_fallback_svg_icon, extract_site_origin, redact_rss_secrets
 from app.domain.parser import parse_torrent_title
@@ -24,6 +25,7 @@ class FeedCreateReq(BaseModel):
     interval_seconds: int = 600
     use_proxy: bool = False
     for_chase: bool = True
+    for_backfill: bool | None = None
     site_cookie: str = Field(default="", max_length=8192)
 
 
@@ -34,6 +36,7 @@ class FeedUpdateReq(BaseModel):
     interval_seconds: int | None = None
     use_proxy: bool | None = None
     for_chase: bool | None = None
+    for_backfill: bool | None = None
     site_cookie: str | None = Field(default=None, max_length=8192)
 
 
@@ -106,6 +109,7 @@ def _validate_feed_inputs(*, name: str | None = None, url: str | None = None) ->
 def _public_feed(f: dict[str, Any]) -> dict[str, Any]:
     out = {k: v for k, v in f.items() if k not in ("url", "site_cookie")}
     out["has_cookie"] = bool(str(f.get("site_cookie") or "").strip())
+    out["site_type"] = "mteam" if is_mteam_site(f.get("site_origin") or f.get("url") or "") else "nexusphp"
     if out.get("last_error"):
         out["last_error"] = redact_rss_secrets(str(out["last_error"]))
     icon_path = (f.get("icon_path") or "").strip()
@@ -151,6 +155,7 @@ def create_feed(payload: FeedCreateReq, request: Request) -> dict[str, Any]:
             interval_seconds=payload.interval_seconds,
             use_proxy=payload.use_proxy,
             for_chase=payload.for_chase,
+            for_backfill=payload.for_backfill,
             site_cookie=payload.site_cookie.strip(),
         )
     except ValueError as exc:
@@ -257,22 +262,34 @@ def test_feed_cookie_search(
     if not feed:
         raise HTTPException(status_code=404, detail="RSS 源不存在")
     cookie = str(feed.get("site_cookie") or "").strip()
-    if not cookie:
-        raise HTTPException(status_code=400, detail="未配置 Cookie")
     origin = (feed.get("site_origin") or extract_site_origin(feed.get("url") or "")).strip()
-    if not origin:
+    mteam = is_mteam_site(origin or feed.get("url") or "")
+    if not cookie:
+        raise HTTPException(status_code=400, detail="未配置 API Key" if mteam else "未配置 Cookie")
+    if not origin and not mteam:
         raise HTTPException(status_code=400, detail="站点地址无效")
     kw = (payload.keyword if payload else "1080p").strip() or "1080p"
     proxy = (c.settings_repo.get("proxy").get("url") or "").strip() if feed.get("use_proxy") else ""
     try:
-        items = c.wall_service.rss_ingest.nexusphp_search.search(
-            origin,
-            kw,
-            cookie=cookie,
-            feed_id=feed_id,
-            proxy=proxy or None,
-            limit=10,
-        )
+        if mteam:
+            items = c.wall_service.rss_ingest.mteam_search.search(
+                origin or feed.get("url") or "",
+                kw,
+                api_key=cookie,
+                feed_id=feed_id,
+                proxy=proxy or None,
+                tmdb_kind="",
+                limit=10,
+            )
+        else:
+            items = c.wall_service.rss_ingest.nexusphp_search.search(
+                origin,
+                kw,
+                cookie=cookie,
+                feed_id=feed_id,
+                proxy=proxy or None,
+                limit=10,
+            )
     except CookieExpiredError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

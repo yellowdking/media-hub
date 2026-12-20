@@ -60,6 +60,7 @@ class FeedsRepo:
         r["enabled"] = bool(r.get("enabled", 1))
         r["use_proxy"] = bool(r.get("use_proxy", 0))
         r["for_chase"] = bool(r.get("for_chase", 1))
+        r["for_backfill"] = bool(r.get("for_backfill", r.get("for_chase", 1)))
         return r
 
     def list(self, enabled_only: bool = False) -> list[dict[str, Any]]:
@@ -87,17 +88,19 @@ class FeedsRepo:
         interval_seconds: int = 600,
         use_proxy: bool = False,
         for_chase: bool = True,
+        for_backfill: bool | None = None,
         site_cookie: str = "",
     ) -> dict[str, Any]:
         if interval_seconds < 300:
             raise ValueError("RSS 刷新间隔不能低于 300 秒")
+        eff_backfill = for_chase if for_backfill is None else bool(for_backfill)
         now = utc_now_iso()
         with self.db.transaction() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO rss_feeds(
-                    name, url, site_origin, icon_path, enabled, interval_seconds, use_proxy, for_chase, site_cookie, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    name, url, site_origin, icon_path, enabled, interval_seconds, use_proxy, for_chase, for_backfill, site_cookie, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -108,6 +111,7 @@ class FeedsRepo:
                     interval_seconds,
                     int(use_proxy),
                     int(for_chase),
+                    int(eff_backfill),
                     (site_cookie or "").strip().removeprefix("Cookie:").removeprefix("cookie:").replace("\r", "").replace("\n", "").strip(),
                     now,
                 ),
@@ -127,6 +131,7 @@ class FeedsRepo:
             "interval_seconds",
             "use_proxy",
             "for_chase",
+            "for_backfill",
             "site_cookie",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
@@ -139,7 +144,7 @@ class FeedsRepo:
             updates["site_cookie"] = sc.replace("\r", "").replace("\n", "").strip()
         if not updates:
             return self.get(feed_id)
-        for bk in ("enabled", "use_proxy", "for_chase"):
+        for bk in ("enabled", "use_proxy", "for_chase", "for_backfill"):
             if bk in updates:
                 updates[bk] = int(bool(updates[bk]))
         sets = ", ".join(f"{k} = ?" for k in updates)

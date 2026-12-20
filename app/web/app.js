@@ -1606,7 +1606,8 @@ async function renderRssView() {
     const cards = feeds.map((f) => {
       const stCls = f.last_status === "ok" ? "tag-ok" : f.last_status === "error" ? "tag-err" : "";
       const stTxt = f.last_status === "ok" ? `ok · ${f.last_item_count}` : (f.last_status || "未抓取");
-      const subTxt = `${f.interval_seconds}s${f.has_cookie ? " · Cookie" : ""}${f.rule_count ? ` · 规则 ${f.rule_count}` : ""}`;
+      const credTag = f.has_cookie ? (f.site_type === "mteam" ? " · API Key" : " · Cookie") : "";
+      const subTxt = `${f.interval_seconds}s${credTag}${f.rule_count ? ` · 规则 ${f.rule_count}` : ""}`;
       return `
         <div class="rss-card">
           <div class="rss-card-head">
@@ -1621,6 +1622,7 @@ async function renderRssView() {
           </div>
           <div class="rss-card-toggles">
             <label class="row" style="gap:5px"><span>追更</span>${switchHtml("", f.for_chase !== false, `onchange="toggleFeedChase(${f.id}, this.checked)"`)}</label>
+            <label class="row" style="gap:5px"><span>补搜</span>${switchHtml("", f.for_backfill !== false, `onchange="toggleFeedBackfill(${f.id}, this.checked)"`)}</label>
             <label class="row" style="gap:5px"><span>代理</span>${switchHtml("", f.use_proxy, `onchange="toggleFeedProxy(${f.id}, this.checked)"`)}</label>
             <label class="row" style="gap:5px"><span>启用</span>${switchHtml("", f.enabled, `onchange="toggleFeedEnabled(${f.id}, this.checked)"`)}</label>
           </div>
@@ -1723,20 +1725,31 @@ async function renderRssView() {
 
 function openFeedDrawer(feedId) {
   const f = feedId ? _cachedFeeds.find((x) => x.id === feedId) : null;
+  const isMteam = f?.site_type === "mteam";
+  const credName = isMteam ? "API Key" : "站点 Cookie";
   openDrawer(f ? "编辑订阅源" : "新增订阅源", `
     <label class="field"><span class="field-lbl">站点名称</span><input id="mfName" value="${esc(f?.name || "")}" /></label>
-    <label class="field"><span class="field-lbl">RSS 链接${f ? "（留空保持不变）" : ""}</span><input id="mfUrl" placeholder="https://..." /></label>
-    <label class="field"><span class="field-lbl">站点 Cookie${f?.has_cookie ? "（已配置，留空保持不变）" : "（可选）"}</span><input type="password" id="mfCookie" placeholder="可选" autocomplete="off" /></label>
+    <label class="field"><span class="field-lbl">RSS 链接${f ? "（留空保持不变）" : ""}</span><input id="mfUrl" placeholder="https://..." oninput="syncFeedCredLabel(${f?.has_cookie ? "true" : "false"})" /></label>
+    <label class="field"><span class="field-lbl" id="mfCredLbl">${credName}${f?.has_cookie ? "（已配置，留空保持不变）" : "（可选）"}</span><input type="password" id="mfCookie" placeholder="可选" autocomplete="off" /></label>
     <label class="field"><span class="field-lbl">刷新时间（秒，最小 300）</span><input type="number" min="300" id="mfInt" value="${f?.interval_seconds || 600}" /></label>
     <div class="switch-row"><span>参与追更</span>${switchHtml('id="mfForChase"', f ? f.for_chase !== false : true)}</div>
+    <div class="switch-row"><span>参与补搜</span>${switchHtml('id="mfForBackfill"', f ? f.for_backfill !== false : true)}</div>
     <div class="switch-row"><span>走全局代理</span>${switchHtml('id="mfProxy"', f ? !!f.use_proxy : true)}</div>
     <div class="switch-row" style="margin-bottom:14px"><span>启用</span>${switchHtml('id="mfEnabled"', f ? !!f.enabled : true)}</div>
     <div class="row">
       <button class="btn btn-primary" onclick="saveFeedDrawer(${feedId ?? "null"})">保存</button>
-      ${f?.has_cookie ? `<button class="btn" onclick="testFeedSearch(${f.id})">测试搜索</button><button class="btn btn-danger" onclick="clearFeedCookie(${f.id})">清除Cookie</button>` : ""}
+      ${f?.has_cookie ? `<button class="btn" onclick="testFeedSearch(${f.id})">测试搜索</button><button class="btn btn-danger" onclick="clearFeedCookie(${f.id})">${isMteam ? "清除Key" : "清除Cookie"}</button>` : ""}
       ${f ? `<button class="btn" onclick="refreshFeedIcon(${f.id})">重抓图标</button>` : ""}
     </div>
   `);
+}
+
+function syncFeedCredLabel(hasCred) {
+  const url = (document.getElementById("mfUrl")?.value || "").toLowerCase();
+  const lbl = document.getElementById("mfCredLbl");
+  if (!lbl || !url) return;
+  const name = url.includes("m-team.") ? "API Key" : "站点 Cookie";
+  lbl.textContent = `${name}${hasCred ? "（已配置，留空保持不变）" : "（可选）"}`;
 }
 
 async function saveFeedDrawer(feedId) {
@@ -1744,6 +1757,7 @@ async function saveFeedDrawer(feedId) {
     name: document.getElementById("mfName").value.trim(),
     interval_seconds: Math.max(300, Number(document.getElementById("mfInt").value || 600)),
     for_chase: document.getElementById("mfForChase").checked,
+    for_backfill: document.getElementById("mfForBackfill").checked,
     use_proxy: document.getElementById("mfProxy").checked,
     enabled: document.getElementById("mfEnabled").checked,
   };
@@ -1768,7 +1782,7 @@ async function testFeedSearch(id) {
 
 async function clearFeedCookie(id) {
   await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ site_cookie: "" }) });
-  toast("已清除 Cookie");
+  toast("已清除");
   closeDrawer();
   renderRssView();
 }
@@ -1788,6 +1802,7 @@ async function pollAllFeedsNow() {
   renderRssView();
 }
 async function toggleFeedChase(id, fc) { await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ for_chase: fc }) }); }
+async function toggleFeedBackfill(id, fb) { await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ for_backfill: fb }) }); }
 async function toggleFeedProxy(id, en) { await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ use_proxy: en }) }); }
 async function toggleFeedEnabled(id, en) { await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ enabled: en }) }); }
 async function setAllFeedsProxy(enabled) { await api("/api/rss/proxy-all", { method: "POST", body: JSON.stringify({ enabled }) }); renderRssView(); }

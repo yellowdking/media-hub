@@ -242,9 +242,24 @@ class MediaWallService:
     def _collect_media_groups(self) -> tuple[dict[tuple[int, str], dict[str, Any]], list[dict[str, Any]]]:
         """Group cached RSS items by resolved (tmdb_id, tmdb_kind), returning unrecognized groups separately."""
         self.tmdb_resolver.ensure_loaded()
-        enabled_feeds = [f for f in self.feeds_repo.list(enabled_only=True) if bool(f.get("for_chase", True))]
-        enabled_ids = [int(f["id"]) for f in enabled_feeds]
+        all_enabled = self.feeds_repo.list(enabled_only=True)
+        chase_ids = {int(f["id"]) for f in all_enabled if bool(f.get("for_chase", True))}
+        backfill_only_ids = {
+            int(f["id"])
+            for f in all_enabled
+            if not bool(f.get("for_chase", True)) and bool(f.get("for_backfill", False))
+        }
+        enabled_ids = sorted(chase_ids | backfill_only_ids)
         raw_items = self.rss_items_repo.list(feed_ids=enabled_ids or None, limit=3000) if enabled_ids else []
+        tracked_sub_keys = (
+            {
+                (int(s["tmdb_id"]), str(s.get("tmdb_kind") or "tv"))
+                for s in self.subs_repo.list()
+                if s.get("status") in ("active", "completed")
+            }
+            if backfill_only_ids
+            else set()
+        )
         cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
         emby_rows = self.emby_repo.list_series()
         emby_by_tmdb = {int(r["tmdb_id"]): r for r in emby_rows if r.get("tmdb_id") is not None}
@@ -254,6 +269,13 @@ class MediaWallService:
         pending_binds: dict[tuple[int, str], list[str]] = {}
 
         for row in raw_items:
+            row_fid = int(row.get("feed_id") or 0)
+            is_backfill_only = row_fid in backfill_only_ids
+            if is_backfill_only:
+                if row.get("tmdb_id") is None:
+                    continue
+                if (int(row["tmdb_id"]), str(row.get("tmdb_kind") or "tv")) not in tracked_sub_keys:
+                    continue
             parsed = parse_torrent_title(
                 row["raw_title"],
                 site_name=row.get("feed_name", ""),

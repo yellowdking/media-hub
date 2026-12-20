@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from app.clients.mteam_search import MTeamSearchClient, is_mteam_site
 from app.clients.nexusphp_search import CookieExpiredError, NexusPhpSearchClient
 from app.clients.rss import (
     MIN_RSS_INTERVAL_SECONDS,
@@ -139,6 +140,7 @@ class RssIngestService:
         run_rss_rules_cb: Callable[..., dict[str, Any]] | None = None,
         rss_rules_repo: RssRulesRepo | None = None,
         nexusphp_search: NexusPhpSearchClient | None = None,
+        mteam_search: MTeamSearchClient | None = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.feeds_repo = feeds_repo
@@ -147,6 +149,7 @@ class RssIngestService:
         self.subs_repo = subs_repo
         self.rss_client = rss_client
         self.nexusphp_search = nexusphp_search or NexusPhpSearchClient()
+        self.mteam_search = mteam_search or MTeamSearchClient()
         self.tmdb_resolver = tmdb_resolver
         self.icons_dir = icons_dir
         self._run_auto_download_cb = run_auto_download_cb
@@ -221,8 +224,9 @@ class RssIngestService:
         *,
         allow_api_all: bool = False,
         drop_stale_non_packs: bool = False,
+        force_resolve: bool = False,
     ) -> int:
-        if not bool(feed.get("for_chase", True)):
+        if not force_resolve and not bool(feed.get("for_chase", True)):
             entries = [
                 {
                     "guid_key": it.guid_key,
@@ -498,13 +502,16 @@ class RssIngestService:
 
         searchable_feeds: list[dict[str, Any]] = []
         for f in feeds:
-            if not bool(f.get("for_chase", True)):
+            if not bool(f.get("for_backfill", f.get("for_chase", True))):
                 continue
             if str(f.get("name") or "").strip().lower() in excluded_low:
                 continue
-            has_cookie = bool(str(f.get("site_cookie") or "").strip())
+            has_cred = bool(str(f.get("site_cookie") or "").strip())
             origin = (f.get("site_origin") or extract_site_origin(f.get("url") or "")).strip()
-            if (has_cookie and origin) or build_nexusphp_search_url(f["url"], kw):
+            if is_mteam_site(origin or f.get("url") or ""):
+                if has_cred:
+                    searchable_feeds.append(f)
+            elif (has_cred and origin) or build_nexusphp_search_url(f["url"], kw):
                 searchable_feeds.append(f)
 
         for idx, feed in enumerate(searchable_feeds):
@@ -513,9 +520,42 @@ class RssIngestService:
             proxy = self._global_proxy() if feed.get("use_proxy") else ""
             cookie = str(feed.get("site_cookie") or "").strip()
             origin = (feed.get("site_origin") or extract_site_origin(feed.get("url") or "")).strip()
+            mteam = is_mteam_site(origin or feed.get("url") or "")
             feed_ok = False
 
-            if cookie and origin:
+            if mteam and cookie:
+                for q_word in queries:
+                    try:
+                        items = self.mteam_search.search(
+                            origin or feed.get("url") or "",
+                            q_word,
+                            api_key=cookie,
+                            feed_id=int(feed["id"]),
+                            proxy=proxy or None,
+                            tmdb_kind=tmdb_kind,
+                        )
+                        feed_ok = True
+                        if items:
+                            stored = self._resolve_and_store_items(
+                                feed,
+                                items,
+                                allow_api_all=True,
+                                drop_stale_non_packs=True,
+                                force_resolve=True,
+                            )
+                            fetched_total += stored
+                            if stored > 0:
+                                break
+                    except CookieExpiredError as exc:
+                        failed_feeds.append({"feed": feed["name"], "error": str(exc)})
+                        logger.warning("M-Team 补搜鉴权失效 (%s): %s", feed["name"], exc)
+                        break
+                    except Exception as exc:
+                        err_s = redact_rss_secrets(str(exc))
+                        failed_feeds.append({"feed": feed["name"], "error": err_s})
+                        logger.debug("M-Team 补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
+                        break
+            elif cookie and origin:
                 for q_word in queries:
                     try:
                         items = self.nexusphp_search.search(
@@ -528,7 +568,11 @@ class RssIngestService:
                         feed_ok = True
                         if items:
                             stored = self._resolve_and_store_items(
-                                feed, items, allow_api_all=True, drop_stale_non_packs=True
+                                feed,
+                                items,
+                                allow_api_all=True,
+                                drop_stale_non_packs=True,
+                                force_resolve=True,
                             )
                             fetched_total += stored
                             if stored > 0:
@@ -553,7 +597,11 @@ class RssIngestService:
                         items = _filter_rss_search_items_by_query(raw_items, q_word)
                         if items:
                             stored = self._resolve_and_store_items(
-                                feed, items, allow_api_all=True, drop_stale_non_packs=True
+                                feed,
+                                items,
+                                allow_api_all=True,
+                                drop_stale_non_packs=True,
+                                force_resolve=True,
                             )
                             fetched_total += stored
                             if stored > 0:

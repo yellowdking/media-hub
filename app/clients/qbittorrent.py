@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from qbittorrentapi import APIConnectionError, Client, Forbidden403Error
 
+from app.clients.mteam_search import MTeamAuthError, is_mteam_dl_token_url, resolve_mteam_download_url
 from app.domain.target_scope import logical_mount_root
 
 _MAGNET_BTIH_RE = re.compile(r"xt=urn:btih:([A-Za-z0-9]{32,40})", re.IGNORECASE)
@@ -163,18 +164,27 @@ def download_torrent_bytes(
         if hit and (now - hit[0]) < _TORRENT_BYTES_TTL_SEC:
             return hit[1]
 
+    fetch_url = url
+    send_cookie = clean_cookie
+    if is_mteam_dl_token_url(url):
+        try:
+            fetch_url = resolve_mteam_download_url(url, api_key=clean_cookie, proxy=proxy or None, timeout=timeout)
+        except MTeamAuthError as exc:
+            raise PermanentTorrentError(str(exc)) from exc
+        send_cookie = ""
+
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            if clean_cookie
+            if (send_cookie or is_mteam_dl_token_url(url))
             else "Mozilla/5.0 (compatible; media-hub/1.0)"
         )
     }
-    if clean_cookie:
-        headers["Cookie"] = clean_cookie
+    if send_cookie:
+        headers["Cookie"] = send_cookie
     with httpx.Client(timeout=timeout, follow_redirects=True, proxy=proxy or None, trust_env=False) as client:
-        resp = client.get(url, headers=headers)
+        resp = client.get(fetch_url, headers=headers)
         if resp.status_code in _PERMANENT_HTTP_CODES:
             raise PermanentTorrentError(f"种子下载链接不可用 (HTTP {resp.status_code})")
         resp.raise_for_status()
