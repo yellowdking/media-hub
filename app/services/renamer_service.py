@@ -459,7 +459,11 @@ class RenamerService:
         if resolved_tid:
             match_refs.append(f"tmdb={resolved_tid}")
         for r in matched_rules:
-            if r.id is not None and self.renamer_repo.is_qb_applied(r.id, t_hash):
+            if (
+                r.id is not None
+                and r.source_season == r.target_season
+                and self.renamer_repo.is_qb_applied(r.id, t_hash)
+            ):
                 continue
             tmdb_hit = bool(r.tmdb_id and resolved_tid and int(r.tmdb_id) == int(resolved_tid)) and matches_offset_qualifiers(
                 r.match_pattern, match_refs
@@ -485,6 +489,30 @@ class RenamerService:
                     eligible_rule_ids.append(r.id)
             else:
                 eff_rules.append(r)
+
+        # Guard single-season cumulative files (e.g. S02E34 on a 36-ep S01 show) against double-offset when max_source_ep=0
+        if resolved_tid and self.tmdb_resolver is not None and any(
+            er.mode == "offset" and er.source_season >= 2 and er.target_season == 1 and er.episode_offset > 0 and er.max_source_ep == 0
+            for er in eff_rules
+        ):
+            guard_cat = self.tmdb_resolver.ensure_seasons_meta(int(resolved_tid), "tv")
+            raw_counts = ((guard_cat or {}).get("seasons_meta") or {}).get("counts") or {}
+            c1 = int(raw_counts.get("1") or 0) if isinstance(raw_counts, dict) else 0
+            if c1 > 0:
+                guarded_rules: list[RenameRuleConfig] = []
+                for er in eff_rules:
+                    if (
+                        er.mode == "offset"
+                        and er.source_season >= 2
+                        and er.target_season == 1
+                        and er.episode_offset > 0
+                        and er.max_source_ep == 0
+                    ):
+                        safe_max = max(1, (c1 + 4) - er.episode_offset)
+                        guarded_rules.append(replace(er, max_source_ep=safe_max))
+                    else:
+                        guarded_rules.append(er)
+                eff_rules = guarded_rules
 
         applied_rule_ids = [
             rid
@@ -647,16 +675,30 @@ class RenamerService:
             executed = 0
             failed = 0
             out: list[dict[str, Any]] = []
-            for op in ops:
-                old_rel, new_rel, is_dir = op["old_path"], op["new_path"], bool(op["is_dir"])
+            file_ops = [op for op in ops if not bool(op["is_dir"])]
+            dir_ops = [op for op in ops if bool(op["is_dir"])]
+            for op in file_ops:
+                old_rel, new_rel = op["old_path"], op["new_path"]
                 out.append({**op, "rule": "下载前自动重命名", "dry_run": eff_dry_run})
                 if eff_dry_run:
                     continue
                 try:
-                    if is_dir:
-                        self.qb_pool.rename_folder(client_cfg, t_hash, old_rel, new_rel)
-                    else:
-                        self.qb_pool.rename_file(client_cfg, t_hash, old_rel, new_rel)
+                    self.qb_pool.rename_file(client_cfg, t_hash, old_rel, new_rel)
+                    self.renamer_repo.add_history(None, old_rel, new_rel, "renamed")
+                    executed += 1
+                except Exception as exc:
+                    self.renamer_repo.add_history(None, old_rel, new_rel, "failed", str(exc))
+                    failed += 1
+            if not eff_dry_run and file_ops and dir_ops and executed > 0:
+                # Let libtorrent's async disk I/O thread commit file renames before renaming parent folder
+                time.sleep(0.3)
+            for op in dir_ops:
+                old_rel, new_rel = op["old_path"], op["new_path"]
+                out.append({**op, "rule": "下载前自动重命名", "dry_run": eff_dry_run})
+                if eff_dry_run:
+                    continue
+                try:
+                    self.qb_pool.rename_folder(client_cfg, t_hash, old_rel, new_rel)
                     self.renamer_repo.add_history(None, old_rel, new_rel, "renamed")
                     executed += 1
                 except Exception as exc:
@@ -672,8 +714,24 @@ class RenamerService:
             if not eff_dry_run and failed == 0 and t_hash:
                 tmdb_enabled = bool(self._tmdb_rename_cfg().get("enabled", True))
                 if resolved_tid is not None or not tmdb_enabled:
-                    self._verified_clean_hashes.add(t_hash.lower())
-                    self._unidentified_retry_after.pop(t_hash.lower(), None)
+                    verified_clean = True
+                    if executed > 0 and file_ops:
+                        try:
+                            post_files = {
+                                str(getattr(f, "name", "") or "").replace("\\", "/").strip("/")
+                                for f in self.qb_pool.list_torrent_files(client_cfg, t_hash)
+                                if getattr(f, "name", "")
+                            }
+                            if post_files:
+                                old_basenames = {Path(op["old_path"]).name for op in file_ops}
+                                cur_basenames = {Path(p).name for p in post_files}
+                                if old_basenames & cur_basenames:
+                                    verified_clean = False
+                        except Exception:
+                            verified_clean = False
+                    if verified_clean:
+                        self._verified_clean_hashes.add(t_hash.lower())
+                        self._unidentified_retry_after.pop(t_hash.lower(), None)
             return {
                 "matched": len(ops),
                 "executed": executed,

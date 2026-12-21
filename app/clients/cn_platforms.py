@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import ssl
+import time
 from typing import Any
 
 import httpx
@@ -354,11 +356,11 @@ class CnPlatformsClient:
         headers = {"User-Agent": _DESKTOP_UA}
         if referer:
             headers["Referer"] = referer
-        attempts: list[str | None] = [None]
+        attempts: list[str | None] = [None, None]
         if self.proxy:
             attempts.append(self.proxy)
         last_exc: Exception | None = None
-        for px in attempts:
+        for idx, px in enumerate(attempts):
             kwargs: dict[str, Any] = {
                 "timeout": self.timeout,
                 "trust_env": False,
@@ -371,8 +373,10 @@ class CnPlatformsClient:
                     resp = client.get(url, params=params, headers=headers)
                     resp.raise_for_status()
                     return resp
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, ssl.SSLError) as exc:
                 last_exc = exc
+                if idx == 0:
+                    time.sleep(0.5)
                 continue
         if last_exc is not None:
             raise last_exc

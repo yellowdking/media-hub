@@ -602,9 +602,22 @@ def _extract_cn_aliases(subtitle: str) -> list[str]:
         if raw_part and raw_part != cleaned and is_valid_title_alias(raw_part) and raw_part not in aliases:
             aliases.append(raw_part)
         if ":" in cleaned or "：" in cleaned:
-            colon_head = re.split(r"[:：]", cleaned, maxsplit=1)[0].strip()
+            colon_head, colon_tail = re.split(r"[:：]", cleaned, maxsplit=1)
+            colon_head = colon_head.strip()
+            colon_tail = colon_tail.strip()
+            is_season_colon_tail = (
+                not colon_tail
+                or bool(
+                    re.match(
+                        r"^(?:第[一二三四五六七八九十百\d]+[季部期篇话]|年番|全\s*\d*\s*[集期话]|完结|最终|重制|Season\b|Part\b|Cour\b|S\d)",
+                        colon_tail,
+                        flags=re.IGNORECASE,
+                    )
+                )
+            )
             if (
-                len(colon_head) >= 2
+                is_season_colon_tail
+                and len(colon_head) >= 2
                 and not _SPINOFF_QUALIFIER_RE.search(colon_head)
                 and is_valid_title_alias(colon_head)
                 and colon_head not in aliases

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlsplit
@@ -297,16 +298,29 @@ def resolve_mteam_download_url(
         "User-Agent": _DESKTOP_UA,
         "x-api-key": clean_key,
     }
-    with httpx.Client(timeout=timeout, follow_redirects=True, proxy=proxy or None, trust_env=False) as client:
-        resp = client.post(endpoint, params={"id": tid}, headers=headers)
-        if resp.status_code in (401, 403):
+    payload: Any = None
+    for attempt in range(3):
+        with httpx.Client(timeout=timeout, follow_redirects=True, proxy=proxy or None, trust_env=False) as client:
+            resp = client.post(endpoint, params={"id": tid}, headers=headers)
+            if resp.status_code in (401, 403):
+                raise MTeamAuthError("M-Team API Key 无效或已过期")
+            if resp.status_code == 429 and attempt < 2:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            payload = resp.json()
+        if isinstance(payload, dict) and str(payload.get("code", "")) == "0":
+            break
+        msg = str(payload.get("message") or "") if isinstance(payload, dict) else ""
+        low_msg = msg.lower()
+        if any(k in low_msg for k in ("key", "token", "auth", "unauth", "login", "登录", "密钥")):
             raise MTeamAuthError("M-Team API Key 无效或已过期")
-        resp.raise_for_status()
-        payload = resp.json()
+        if attempt < 2 and any(k in low_msg for k in ("頻繁", "频繁", "too many", "rate", "limit")):
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        raise RuntimeError(f"M-Team 获取下载链接失败: {msg or '未知错误'}")
     if not isinstance(payload, dict) or str(payload.get("code", "")) != "0":
         msg = str(payload.get("message") or "") if isinstance(payload, dict) else ""
-        if any(k in msg.lower() for k in ("key", "token", "auth", "unauth", "login", "登录", "密钥")):
-            raise MTeamAuthError("M-Team API Key 无效或已过期")
         raise RuntimeError(f"M-Team 获取下载链接失败: {msg or '未知错误'}")
     dl_url = str(payload.get("data") or "").strip()
     if not dl_url.lower().startswith(("http://", "https://")):

@@ -148,9 +148,64 @@ class TmdbResolver:
             self._emby_by_tmdb = emby_by_tmdb
             self._loaded = True
 
-    def _pick_by_year(self, rows: list[dict[str, Any]], year: int | None, *, season: int = 1) -> dict[str, Any] | None:
+    @staticmethod
+    def _is_pure_latin_title(text: str) -> bool:
+        s = (text or "").strip()
+        if not s or not re.search(r"[A-Za-z]", s):
+            return False
+        return not bool(re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0400-\u04ff]", s))
+
+    @classmethod
+    def _strip_latin_article(cls, norm_text: str) -> str:
+        for pref in ("the", "an", "a"):
+            if norm_text.startswith(pref) and len(norm_text) > len(pref) + 3:
+                return norm_text[len(pref) :]
+        return norm_text
+
+    @classmethod
+    def _latin_title_conflicts(cls, norm_en: str, cat_row: dict[str, Any] | None) -> bool:
+        """Return True if a Western show's Latin original_title clearly disagrees with parsed English title."""
+        if not norm_en or len(norm_en) < 4 or not cat_row:
+            return False
+        orig = str(cat_row.get("original_title") or "").strip()
+        if not cls._is_pure_latin_title(orig):
+            return False
+        latin_norms: set[str] = set()
+        for cand in (orig, cat_row.get("title"), *(cat_row.get("aliases") or [])):
+            s = str(cand or "").strip()
+            if cls._is_pure_latin_title(s):
+                nk = norm_title(s)
+                if nk:
+                    latin_norms.add(nk)
+                    latin_norms.add(cls._strip_latin_article(nk))
+        if not latin_norms:
+            return False
+        en_variants = {norm_en, cls._strip_latin_article(norm_en)}
+        for ev in en_variants:
+            for ln in latin_norms:
+                if ev == ln or (len(ev) >= 4 and len(ln) >= 4 and (ev in ln or ln in ev)):
+                    return False
+        return True
+
+    def _pick_by_year(
+        self,
+        rows: list[dict[str, Any]],
+        year: int | None,
+        *,
+        season: int = 1,
+        max_ep: int = 0,
+    ) -> dict[str, Any] | None:
         if len(rows) == 1:
-            return rows[0]
+            row = rows[0]
+            if (
+                year
+                and row.get("year")
+                and abs(int(row["year"]) - year) >= 3
+                and season == 1
+                and max_ep < 25
+            ):
+                return None
+            return row
         if year:
             exact_yr = [r for r in rows if r.get("year") and abs(int(r["year"]) - year) <= 1]
             if len(exact_yr) == 1:
@@ -227,6 +282,7 @@ class TmdbResolver:
                             "reason": "",
                             "candidates": [],
                         }
+            max_ep = max(parsed.episodes or [0])
             for nq in norm_all:
                 mp = self._mappings.get(nq)
                 if mp and mp.get("tmdb_id"):
@@ -235,12 +291,18 @@ class TmdbResolver:
                     cat_row = self._catalog.get((tid, mk))
                     cat_year = (cat_row or {}).get("year")
                     if (
+                        mp.get("source") != "manual"
+                        and nq != norm_en
+                        and self._latin_title_conflicts(norm_en, cat_row)
+                    ):
+                        continue
+                    if (
                         parsed.year
                         and cat_year
                         and abs(int(cat_year) - int(parsed.year)) > 1
                         and not (mp.get("source") == "manual" and int(cat_year) <= int(parsed.year))
                         and not (season >= 2 and int(cat_year) <= int(parsed.year))
-                        and not (season == 1 and max(parsed.episodes or [0]) >= 25 and int(cat_year) <= int(parsed.year))
+                        and not (season == 1 and max_ep >= 25 and int(cat_year) <= int(parsed.year))
                     ):
                         continue
                     eff_cat = (
@@ -264,7 +326,9 @@ class TmdbResolver:
             for nq in norm_all:
                 hits = self._catalog_by_norm.get(nq) or []
                 if hits:
-                    picked = self._pick_by_year(hits, parsed.year, season=season)
+                    if nq != norm_en and norm_en:
+                        hits = [h for h in hits if not self._latin_title_conflicts(norm_en, h)]
+                    picked = self._pick_by_year(hits, parsed.year, season=season, max_ep=max_ep)
                     if picked:
                         return {
                             "confident": True,
@@ -282,7 +346,16 @@ class TmdbResolver:
             for nq in norm_all:
                 rows = [r for r in (self._emby_by_norm.get(nq) or []) if r.get("tmdb_id") is not None]
                 if rows:
-                    picked = self._pick_by_year(rows, parsed.year, season=season)
+                    if nq != norm_en and norm_en:
+                        rows = [
+                            r
+                            for r in rows
+                            if not self._latin_title_conflicts(
+                                norm_en,
+                                self._catalog.get((int(r["tmdb_id"]), tmdb_kind)) or r,
+                            )
+                        ]
+                    picked = self._pick_by_year(rows, parsed.year, season=season, max_ep=max_ep)
                     if picked:
                         tid = int(picked["tmdb_id"])
                         cat_row = self._catalog.get((tid, tmdb_kind))

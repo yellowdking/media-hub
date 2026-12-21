@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import ssl
+import time
 from typing import Any
 
 import httpx
@@ -275,14 +277,25 @@ class DoubanClient:
             "trust_env": False,
             "follow_redirects": True,
         }
-        try:
-            with httpx.Client(**kw) as client:
-                resp = client.get(url, params=params)
-        except httpx.TransportError:
-            if not self.proxy:
-                raise
-            with httpx.Client(**kw, proxy=self.proxy) as client:
-                resp = client.get(url, params=params)
+        attempts: list[str | None] = [None, None]
+        if self.proxy:
+            attempts.append(self.proxy)
+        resp: httpx.Response | None = None
+        last_exc: Exception | None = None
+        for idx, px in enumerate(attempts):
+            try:
+                client_kw = {**kw, "proxy": px} if px else kw
+                with httpx.Client(**client_kw) as client:
+                    resp = client.get(url, params=params)
+                break
+            except (httpx.TransportError, ssl.SSLError) as exc:
+                last_exc = exc
+                if idx == 0:
+                    time.sleep(0.5)
+                continue
+        if resp is None:
+            assert last_exc is not None
+            raise last_exc
 
         if resp.status_code == 404:
             return None

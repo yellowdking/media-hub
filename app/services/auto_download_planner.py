@@ -737,7 +737,7 @@ class AutoDownloadPlanner:
                 raise RuntimeError("推送种子到 qBittorrent 未返回有效 Hash")
             if (uncertain or add_paused or not disk_ok) and not uncertain:
                 if (
-                    parsed.is_complete_pack
+                    (parsed.is_complete_pack or len([int(x) for x in episodes if int(x) > 0]) >= 2)
                     and wanted_eps
                     and episodes
                     and set(int(x) for x in wanted_eps) < set(int(x) for x in episodes if int(x) > 0)
@@ -1804,6 +1804,35 @@ class AutoDownloadPlanner:
                             redundant_paused_recs.append(sib_dl)
                             seen_redundant_ids.add(sid_int)
 
+                    multi_wanted_eps: list[int] | None = None
+                    if not ep_part and tkind != "movie" and len(ep_arg) >= 2:
+                        wanted_set: list[int] = [me]
+                        for ms_i, me_i in mapped_all:
+                            if (ms_i, me_i) == (ms, me) or me_i <= 0:
+                                continue
+                            sib_qb_w = qb_inv.get((tid, tkind, ms_i, me_i)) or qb_inv.get((tid, tkind, ms_i, -1))
+                            sib_dl_w = dl_best.get((tid, tkind, ms_i, me_i)) or dl_best.get((tid, tkind, ms_i, -1))
+                            sib_emby_w = emby_eps.get((ms_i, me_i))
+                            sib_w_act, _ = evaluate_episode_action(
+                                cand_match_level=best_ml,
+                                cand_tier=best_sp.tier,
+                                cand_score=best_sp.score,
+                                cand_gb=best_parsed.per_episode_gb,
+                                cand_res=best_sp.resolution,
+                                cand_label=best_sp.label,
+                                qb_entry=sib_qb_w,
+                                in_emby=sib_emby_w is not None,
+                                emby_ep=sib_emby_w,
+                                dl_rec=sib_dl_w,
+                                sub=sub,
+                                cand_is_hfr=best_sp.is_hfr,
+                                cand_source=best_sp.source,
+                                cand_is_hdr=best_sp.is_hdr,
+                            )
+                            if sib_w_act in ("download", "upgrade") and me_i not in wanted_set:
+                                wanted_set.append(me_i)
+                        multi_wanted_eps = sorted(wanted_set)
+
                     if _try_push(
                         best_row,
                         best_parsed,
@@ -1815,6 +1844,7 @@ class AutoDownloadPlanner:
                         old_rec=all_old_recs[0] if all_old_recs else None,
                         extra_old_recs=all_old_recs[1:] if len(all_old_recs) > 1 else None,
                         redundant_paused_recs=redundant_paused_recs or None,
+                        wanted_eps=multi_wanted_eps,
                     ):
                         for ms_i, me_i in mapped_all:
                             covered_episodes.add((ms_i, me_i, ep_part))
