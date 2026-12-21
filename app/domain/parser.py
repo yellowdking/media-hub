@@ -585,6 +585,18 @@ def _extract_cn_aliases(subtitle: str) -> list[str]:
         cleaned = _CN_SUBTITLE_SPEC_TAIL_RE.sub("", cleaned).strip(" .-_")
         if not is_valid_title_alias(cleaned):
             continue
+        bilingual_m = re.match(
+            r"^([\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]{2,})\s+(.+)$",
+            cleaned,
+        )
+        if bilingual_m:
+            cn_head = bilingual_m.group(1).strip(" .-_")
+            foreign_tail = bilingual_m.group(2).strip(" .-_")
+            if re.search(r"[\u4e00-\u9fff]", cn_head) and re.search(r"[\uac00-\ud7af\u3040-\u30ff]", foreign_tail):
+                if is_valid_title_alias(cn_head) and cn_head not in aliases:
+                    aliases.append(cn_head)
+                if is_valid_title_alias(foreign_tail) and foreign_tail not in aliases:
+                    aliases.append(foreign_tail)
         if cleaned not in aliases:
             aliases.append(cleaned)
         if raw_part and raw_part != cleaned and is_valid_title_alias(raw_part) and raw_part not in aliases:

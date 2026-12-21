@@ -15,7 +15,7 @@ from app.clients.nexusphp_search import CookieExpiredError, parse_nexusphp_torre
 from app.clients.rss import RssItem
 from app.domain.parser import parse_torrent_title
 from app.main import create_app
-from app.services.qb_manager_service import SLOW_FAILOVER_SECONDS
+from app.services.qb_manager_service import SLOW_FAILOVER_SEARCH_COOLDOWN_SECONDS, SLOW_FAILOVER_SECONDS
 from app.services.rss_ingest_service import _filter_rss_search_items_by_query, _is_stale_backfill_non_pack
 
 _SAMPLE_AUDIENCES_HTML = """
@@ -410,8 +410,8 @@ def test_seeder_ranking_cookie_download_and_slow_cross_site_failover(tmp_path: P
     assert r2["clients"]["qb1"]["failover"] == 0
     assert slow_hash not in deleted_hashes
 
-    # Now audiences ADWeb E02 appears via Cookie search (reset search throttle & simulate next search)
-    fake_clock[0] += SLOW_FAILOVER_SECONDS + 300
+    # Now audiences ADWeb E02 appears via Cookie search (past search cooldown)
+    fake_clock[0] += SLOW_FAILOVER_SEARCH_COOLDOWN_SECONDS + 300
     monkeypatch.setattr(
         c.wall_service.rss_ingest.nexusphp_search,
         "search",

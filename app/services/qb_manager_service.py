@@ -34,6 +34,7 @@ SEEDING_STATES = {"uploading", "stalledUP", "queuedUP", "forcedUP", "checkingUP"
 _STOPPED_STATES = {"stoppedDL", "pausedDL", "stoppedUP", "pausedUP"}
 _ACTIVE_DL_STATES = {"downloading", "stalledDL", "metaDL", "forcedDL"}
 SLOW_FAILOVER_SECONDS = 1800.0
+SLOW_FAILOVER_SEARCH_COOLDOWN_SECONDS = 14400.0
 SLOW_SPEED_THRESHOLD_BPS = 50 * 1024
 HEALTHY_SPEED_THRESHOLD_BPS = 100 * 1024
 SLOW_MAX_PROGRESS = 0.85
@@ -894,7 +895,7 @@ class QbManagerService:
         alt = self._find_failover_alternative(dl_rec)
         if alt is None:
             last_s = self._failover_search_ts.get((tid, tkind), 0.0)
-            if (now_ts - last_s) >= SLOW_FAILOVER_SECONDS:
+            if (now_ts - last_s) >= SLOW_FAILOVER_SEARCH_COOLDOWN_SECONDS:
                 self._failover_search_ts[(tid, tkind)] = now_ts
                 try:
                     self.wall_service.rss_ingest.search_missing_via_rss(

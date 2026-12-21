@@ -53,6 +53,8 @@ def create_app(*, db_path: Path | None = None, start_scheduler: bool = True) -> 
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     resolved_db = db_path or settings.db_path
     data_dir = resolved_db.parent if db_path is not None else settings.data_dir
