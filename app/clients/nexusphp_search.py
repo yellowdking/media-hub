@@ -19,6 +19,16 @@ _DESKTOP_UA = (
 _DETAILS_ID_RE = re.compile(r"details\.php\?(?:[^\"'#]*&)?id=(\d+)", re.IGNORECASE)
 _RSS_TEAM_PARAM_RE = re.compile(r"^tea(?:m)?(\d+)$", re.IGNORECASE)
 _RSS_TAG_PARAM_RE = re.compile(r"^tag(\d+)$", re.IGNORECASE)
+_CAT_HREF_RE = re.compile(r"cat(?:%5B%5D|\[\])?=(\d{3})", re.IGNORECASE)
+_CAT_ID_LABELS = {
+    "401": "电影",
+    "402": "剧集",
+    "403": "综艺",
+    "404": "纪录片",
+    "405": "动漫",
+    "406": "MV",
+    "407": "体育",
+}
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB)\s*$", re.IGNORECASE)
 _INT_RE = re.compile(r"^\s*(\d[\d,]*)\s*$")
 _DATETIME_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\b")
@@ -335,6 +345,147 @@ class _NexusPhpTorrentsParser(HTMLParser):
             self._cur_row["subtitle_parts"].append(data)
 
 
+class _HhanTorrentsParser(HTMLParser):
+    """Parse Tailwind-based HHanClub torrents.php <div class='... torrent-table-sub-info'> rows."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.found_rows_container = False
+        self.rows: list[dict[str, Any]] = []
+        self._row_depth = 0
+        self._cur_row: dict[str, Any] | None = None
+        self._in_title_a = False
+        self._title_parts: list[str] = []
+        self._in_small_depth = 0
+        self._small_parts: list[str] = []
+        self._in_size_depth = 0
+        self._size_parts: list[str] = []
+        self._in_added_depth = 0
+        self._added_parts: list[str] = []
+        self._in_seeders_depth = 0
+        self._seeders_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls_tokens = {c.lower() for c in attr_map.get("class", "").split() if c}
+
+        if t == "div":
+            if self._row_depth == 0:
+                if "torrent-table-sub-info" in cls_tokens:
+                    self.found_rows_container = True
+                    self._row_depth = 1
+                    self._cur_row = {
+                        "tid": "",
+                        "main_title": "",
+                        "subtitle": "",
+                        "download_href": "",
+                        "category": "",
+                        "pub_date": "",
+                        "size_bytes": 0,
+                        "seeders": -1,
+                    }
+                return
+            self._row_depth += 1
+            if self._in_small_depth > 0:
+                self._in_small_depth += 1
+            elif "torrent-info-text-small_name" in cls_tokens:
+                self._in_small_depth = 1
+                self._small_parts = []
+            if self._in_size_depth > 0:
+                self._in_size_depth += 1
+            elif "torrent-info-text-size" in cls_tokens:
+                self._in_size_depth = 1
+                self._size_parts = []
+            if self._in_added_depth > 0:
+                self._in_added_depth += 1
+            elif "torrent-info-text-added" in cls_tokens:
+                self._in_added_depth = 1
+                self._added_parts = []
+            if self._in_seeders_depth > 0:
+                self._in_seeders_depth += 1
+            elif "torrent-info-text-seeders" in cls_tokens:
+                self._in_seeders_depth = 1
+                self._seeders_parts = []
+            return
+
+        if self._row_depth == 0 or self._cur_row is None:
+            return
+
+        if t == "span" and self._in_added_depth > 0 and not self._cur_row["pub_date"]:
+            m_dt = _DATETIME_RE.search(attr_map.get("title", "").strip())
+            if m_dt:
+                self._cur_row["pub_date"] = m_dt.group(1)
+            return
+
+        if t == "a":
+            href = attr_map.get("href", "").strip()
+            low_href = href.lower()
+            if "download.php" in low_href and not self._cur_row["download_href"]:
+                self._cur_row["download_href"] = href
+                return
+            if not self._cur_row["category"]:
+                m_cat = _CAT_HREF_RE.search(href)
+                if m_cat:
+                    self._cur_row["category"] = _CAT_ID_LABELS.get(m_cat.group(1), m_cat.group(1))
+                    return
+            if "torrent-info-text-name" in cls_tokens and not self._cur_row["tid"]:
+                m_det = _DETAILS_ID_RE.search(href)
+                if m_det:
+                    self._cur_row["tid"] = m_det.group(1)
+                    self._in_title_a = True
+                    self._title_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._row_depth == 0 or self._cur_row is None:
+            return
+        if t == "a" and self._in_title_a:
+            self._in_title_a = False
+            self._cur_row["main_title"] = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+            return
+        if t == "div":
+            if self._in_small_depth > 0:
+                self._in_small_depth -= 1
+                if self._in_small_depth == 0:
+                    self._cur_row["subtitle"] = re.sub(r"\s+", " ", "".join(self._small_parts)).strip()
+            if self._in_size_depth > 0:
+                self._in_size_depth -= 1
+                if self._in_size_depth == 0:
+                    self._cur_row["size_bytes"] = _parse_size_bytes("".join(self._size_parts))
+            if self._in_added_depth > 0:
+                self._in_added_depth -= 1
+                if self._in_added_depth == 0 and not self._cur_row["pub_date"]:
+                    m_dt = _DATETIME_RE.search("".join(self._added_parts))
+                    if m_dt:
+                        self._cur_row["pub_date"] = m_dt.group(1)
+            if self._in_seeders_depth > 0:
+                self._in_seeders_depth -= 1
+                if self._in_seeders_depth == 0:
+                    m_int = _INT_RE.match("".join(self._seeders_parts).strip())
+                    if m_int:
+                        self._cur_row["seeders"] = int(m_int.group(1).replace(",", ""))
+            self._row_depth -= 1
+            if self._row_depth == 0:
+                if self._cur_row["tid"] and self._cur_row["main_title"]:
+                    self.rows.append(self._cur_row)
+                self._cur_row = None
+
+    def handle_data(self, data: str) -> None:
+        if self._row_depth == 0 or self._cur_row is None:
+            return
+        if self._in_title_a:
+            self._title_parts.append(data)
+        if self._in_small_depth > 0:
+            self._small_parts.append(data)
+        if self._in_size_depth > 0:
+            self._size_parts.append(data)
+        if self._in_added_depth > 0:
+            self._added_parts.append(data)
+        if self._in_seeders_depth > 0:
+            self._seeders_parts.append(data)
+
+
 def parse_nexusphp_torrents_html(
     html_text: str,
     *,
@@ -342,7 +493,7 @@ def parse_nexusphp_torrents_html(
     feed_id: int = 0,
     limit: int = 50,
 ) -> list[RssItem]:
-    """Parse NexusPHP torrents.php HTML into normalized RssItem entries with live seeders."""
+    """Parse NexusPHP torrents.php HTML (classic table or HHanClub Tailwind rows) into RssItem entries."""
     body = html_text or ""
     low = body[:8192].lower()
     if any(m in low for m in ("cf-challenge", "just a moment...", "attention required! | cloudflare")):
@@ -352,13 +503,46 @@ def parse_nexusphp_torrents_html(
     parser.feed(body)
     parser.close()
 
+    origin = site_origin.rstrip("/")
     if not parser.found_torrents_table:
+        if "torrent-table-sub-info" in body or "torrent-info-text-name" in body:
+            hhan = _HhanTorrentsParser()
+            hhan.feed(body)
+            hhan.close()
+            if hhan.found_rows_container:
+                items: list[RssItem] = []
+                seen_tids: set[str] = set()
+                for row in hhan.rows:
+                    tid = str(row["tid"]).strip()
+                    if not tid or tid in seen_tids:
+                        continue
+                    seen_tids.add(tid)
+                    main_title = str(row["main_title"]).strip()
+                    subtitle = str(row["subtitle"]).strip()
+                    if subtitle and subtitle.lower() in main_title.lower():
+                        subtitle = ""
+                    full_title = f"{main_title}[{subtitle}]" if subtitle else main_title
+                    dl_href = str(row["download_href"] or "").strip()
+                    download_url = urljoin(f"{origin}/", dl_href) if dl_href else f"{origin}/download.php?id={tid}"
+                    guid_key = hashlib.sha1(f"{feed_id}:nexusphp:{tid}".encode("utf-8")).hexdigest()
+                    items.append(
+                        RssItem(
+                            guid_key=guid_key,
+                            title=full_title,
+                            category=str(row.get("category") or "").strip(),
+                            pub_date=str(row.get("pub_date") or "").strip(),
+                            download_url=download_url,
+                            enclosure_bytes=int(row.get("size_bytes") or 0),
+                            seeders=int(row.get("seeders", -1)),
+                        )
+                    )
+                    if len(items) >= max(1, int(limit)):
+                        break
+                return items
         full_low = body.lower()
         if any(m in full_low for m in ("takelogin.php", "action=\"login.php\"", "action='login.php'", "name=\"password\"")):
             raise CookieExpiredError("站点 Cookie 已失效，请重新填写")
         return []
-
-    origin = site_origin.rstrip("/")
     items: list[RssItem] = []
     seen_tids: set[str] = set()
     for row in parser.rows:
@@ -416,29 +600,37 @@ def parse_nexusphp_torrents_html(
     return items
 
 
-def extract_nexusphp_search_filters(feed_url: str) -> list[tuple[str, str]]:
-    """Inherit team/tag filter parameters from a NexusPHP RSS URL (tea20=1 -> team20=1, tag3=1 -> tag3=1)."""
+def extract_nexusphp_search_filters(feed_url: str, *, site_origin: str = "") -> list[tuple[str, str]]:
+    """Inherit team/tag filter parameters from a NexusPHP RSS URL (tea20=1 -> team20=1, tag3=1 -> tag3=1).
+
+    For HHanClub (when site_origin is provided), translates team filters to team[]=<N> and defaults
+    unscoped feeds to team[]=1 (HHWEB) so backfill only pulls official releases.
+    """
     raw = (feed_url or "").strip()
-    if not raw:
-        return []
+    is_hhan = "hhanclub." in (site_origin or "").lower()
     out: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for k, v in parse_qsl(urlsplit(raw).query, keep_blank_values=False):
-        if str(v).strip() not in ("1", "true", "True"):
-            continue
-        m_team = _RSS_TEAM_PARAM_RE.match(k)
-        if m_team:
-            nk = f"team{m_team.group(1)}"
-            if nk not in seen:
-                seen.add(nk)
-                out.append((nk, "1"))
-            continue
-        m_tag = _RSS_TAG_PARAM_RE.match(k)
-        if m_tag:
-            nk = f"tag{m_tag.group(1)}"
-            if nk not in seen:
-                seen.add(nk)
-                out.append((nk, "1"))
+    seen: set[tuple[str, str]] = set()
+    has_team = False
+    if raw:
+        for k, v in parse_qsl(urlsplit(raw).query, keep_blank_values=False):
+            if str(v).strip() not in ("1", "true", "True"):
+                continue
+            m_team = _RSS_TEAM_PARAM_RE.match(k)
+            if m_team:
+                has_team = True
+                pair = ("team[]", m_team.group(1)) if is_hhan else (f"team{m_team.group(1)}", "1")
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+                continue
+            m_tag = _RSS_TAG_PARAM_RE.match(k)
+            if m_tag:
+                pair = (f"tag{m_tag.group(1)}", "1")
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+    if is_hhan and not has_team:
+        out.append(("team[]", "1"))
     return out
 
 
@@ -478,7 +670,7 @@ class NexusPhpSearchClient:
         clean_cookie = normalize_cookie_header(cookie)
         if not clean_cookie:
             raise ValueError("未配置站点 Cookie")
-        extra_params = extract_nexusphp_search_filters(feed_url)
+        extra_params = extract_nexusphp_search_filters(feed_url, site_origin=site_origin)
         url = self.build_search_url(site_origin, keyword, extra_params=extra_params)
         if not url:
             return []

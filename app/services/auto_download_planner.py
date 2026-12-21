@@ -660,6 +660,7 @@ class AutoDownloadPlanner:
         offset_rules: list[dict[str, Any]] | None = None,
         client_metrics: dict[str, dict[str, Any]] | None = None,
         site_last_push: dict[str, float] | None = None,
+        immediate_start: bool = False,
     ) -> dict[str, Any]:
         chase_targets = list_chase_targets(self.settings_repo)
         req_bytes = int(row.get("enclosure_bytes") or parsed.size_bytes or 0)
@@ -764,26 +765,29 @@ class AutoDownloadPlanner:
                     except Exception as exc:
                         logger.warning("添加种子后预重命名失败 (%s): %s", torrent_hash, exc)
                 if add_paused and disk_ok:
-                    mode_cfg = self.settings_repo.get("mode")
-                    if not bool(mode_cfg.get("qb_manager_dry_run", True)) and not bool(
-                        mode_cfg.get("renamer_dry_run", True)
-                    ):
-                        rule = next(
-                            (
-                                r
-                                for r in self.qb_repo.list_rules(client_name=qb_name, enabled_only=True)
-                                if (r.get("category") or "").strip().lower() == category.lower()
-                            ),
-                            None,
-                        )
-                        delay_h = float((rule or {}).get("delay_start_hours") or 0)
-                        if delay_h <= 0:
-                            resume_fn = getattr(self.qb_pool, "resume_torrent", None)
-                            if callable(resume_fn):
-                                try:
-                                    resume_fn(qb_cfg, torrent_hash)
-                                except Exception as exc:
-                                    logger.debug("0延迟预改名后立即启动失败 (%s): %s", torrent_hash, exc)
+                    should_resume_now = bool(immediate_start)
+                    if not should_resume_now:
+                        mode_cfg = self.settings_repo.get("mode")
+                        if not bool(mode_cfg.get("qb_manager_dry_run", True)) and not bool(
+                            mode_cfg.get("renamer_dry_run", True)
+                        ):
+                            rule = next(
+                                (
+                                    r
+                                    for r in self.qb_repo.list_rules(client_name=qb_name, enabled_only=True)
+                                    if (r.get("category") or "").strip().lower() == category.lower()
+                                ),
+                                None,
+                            )
+                            delay_h = float((rule or {}).get("delay_start_hours") or 0)
+                            should_resume_now = delay_h <= 0
+                    if should_resume_now:
+                        resume_fn = getattr(self.qb_pool, "resume_torrent", None)
+                        if callable(resume_fn):
+                            try:
+                                resume_fn(qb_cfg, torrent_hash)
+                            except Exception as exc:
+                                logger.warning("预改名后立即启动下载失败 (%s): %s", torrent_hash, exc)
 
         rec = self.downloads_repo.create(
             {
@@ -1048,6 +1052,7 @@ class AutoDownloadPlanner:
         *,
         grouped: dict[tuple[int, str], dict[str, Any]],
         only_tmdb: tuple[int, str] | None = None,
+        immediate_start: bool = False,
     ) -> dict[str, Any]:
         with self._download_lock:
             mode_cfg = self.settings_repo.get("mode")
@@ -1116,6 +1121,7 @@ class AutoDownloadPlanner:
                             offset_rules=offset_rules,
                             client_metrics=cycle_metrics,
                             site_last_push=site_last_push,
+                            immediate_start=immediate_start,
                         )
                         if gk:
                             self._failed_guids.pop(gk, None)

@@ -925,7 +925,10 @@ class QbManagerService:
             self._slow_dl_since.pop(slow_key, None)
             self.wall_service.planner.invalidate_qb_inventory()
             try:
-                self.wall_service.run_auto_download(only_tmdb=(tid, tkind))
+                try:
+                    self.wall_service.run_auto_download(only_tmdb=(tid, tkind), immediate_start=True)
+                except TypeError:
+                    self.wall_service.run_auto_download(only_tmdb=(tid, tkind))
             except Exception as exc:
                 logger.warning("慢种切站后重新推送失败 (tmdb=%s): %s", tid, exc)
 

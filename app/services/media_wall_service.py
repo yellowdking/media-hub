@@ -1217,10 +1217,19 @@ class MediaWallService:
                 self.subs_repo.set_status(int(tmdb_id), tmdb_kind, "paused")
         return {"ok": True}
 
-    def run_auto_download(self, *, only_tmdb: tuple[int, str] | None = None) -> dict[str, Any]:
+    def run_auto_download(
+        self,
+        *,
+        only_tmdb: tuple[int, str] | None = None,
+        immediate_start: bool = False,
+    ) -> dict[str, Any]:
         grouped, _ = self._collect_media_groups()
         auto_subscribed = self.sync_auto_subscriptions(grouped)
         self.sync_subscription_completion_states(refresh_tmdb=(only_tmdb is None), grouped=grouped)
-        res = self.planner.run_auto_download(grouped=grouped, only_tmdb=only_tmdb)
+        res = self.planner.run_auto_download(
+            grouped=grouped,
+            only_tmdb=only_tmdb,
+            immediate_start=immediate_start,
+        )
         res["auto_subscribed"] = auto_subscribed
         return res

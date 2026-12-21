@@ -524,13 +524,17 @@ class RssIngestService:
             feed_ok = False
 
             if mteam and cookie:
+                fid_int = int(feed["id"])
+                matched_before = sum(
+                    1 for r in self.rss_items_repo.list_for_tmdb(tid, tmdb_kind) if int(r.get("feed_id") or 0) == fid_int
+                )
                 for q_word in queries:
                     try:
                         items = self.mteam_search.search(
                             origin or feed.get("url") or "",
                             q_word,
                             api_key=cookie,
-                            feed_id=int(feed["id"]),
+                            feed_id=fid_int,
                             feed_url=str(feed.get("url") or ""),
                             proxy=proxy or None,
                             tmdb_kind=tmdb_kind,
@@ -545,7 +549,12 @@ class RssIngestService:
                                 force_resolve=True,
                             )
                             fetched_total += stored
-                            if stored > 0:
+                            matched_after = sum(
+                                1
+                                for r in self.rss_items_repo.list_for_tmdb(tid, tmdb_kind)
+                                if int(r.get("feed_id") or 0) == fid_int
+                            )
+                            if matched_after > matched_before:
                                 break
                     except CookieExpiredError as exc:
                         failed_feeds.append({"feed": feed["name"], "error": str(exc)})
@@ -557,13 +566,17 @@ class RssIngestService:
                         logger.debug("M-Team 补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
                         break
             elif cookie and origin:
+                fid_int = int(feed["id"])
+                matched_before = sum(
+                    1 for r in self.rss_items_repo.list_for_tmdb(tid, tmdb_kind) if int(r.get("feed_id") or 0) == fid_int
+                )
                 for q_word in queries:
                     try:
                         items = self.nexusphp_search.search(
                             origin,
                             q_word,
                             cookie=cookie,
-                            feed_id=int(feed["id"]),
+                            feed_id=fid_int,
                             feed_url=str(feed.get("url") or ""),
                             proxy=proxy or None,
                         )
@@ -577,7 +590,12 @@ class RssIngestService:
                                 force_resolve=True,
                             )
                             fetched_total += stored
-                            if stored > 0:
+                            matched_after = sum(
+                                1
+                                for r in self.rss_items_repo.list_for_tmdb(tid, tmdb_kind)
+                                if int(r.get("feed_id") or 0) == fid_int
+                            )
+                            if matched_after > matched_before:
                                 break
                     except CookieExpiredError as exc:
                         failed_feeds.append({"feed": feed["name"], "error": str(exc)})
@@ -589,12 +607,16 @@ class RssIngestService:
                         logger.debug("站点 Cookie 补搜失败 (%s / %s): %s", feed["name"], q_word, err_s)
                         break
             else:
+                fid_int = int(feed["id"])
+                matched_before = sum(
+                    1 for r in self.rss_items_repo.list_for_tmdb(tid, tmdb_kind) if int(r.get("feed_id") or 0) == fid_int
+                )
                 for q_word in queries:
                     search_url = build_nexusphp_search_url(feed["url"], q_word)
                     if not search_url:
                         continue
                     try:
-                        raw_items = self.rss_client.fetch_feed(search_url, feed_id=int(feed["id"]), proxy=proxy or None)
+                        raw_items = self.rss_client.fetch_feed(search_url, feed_id=fid_int, proxy=proxy or None)
                         feed_ok = True
                         items = _filter_rss_search_items_by_query(raw_items, q_word)
                         if items:
@@ -606,7 +628,12 @@ class RssIngestService:
                                 force_resolve=True,
                             )
                             fetched_total += stored
-                            if stored > 0:
+                            matched_after = sum(
+                                1
+                                for r in self.rss_items_repo.list_for_tmdb(tid, tmdb_kind)
+                                if int(r.get("feed_id") or 0) == fid_int
+                            )
+                            if matched_after > matched_before:
                                 break
                     except Exception as exc:
                         err_s = redact_rss_secrets(str(exc))
@@ -624,7 +651,10 @@ class RssIngestService:
         dl_res = None
         sub = self.subs_repo.get(tid, tmdb_kind) or self.subs_repo.get(tid, "tv")
         if run_auto_download and fetched_total > 0 and sub and sub["status"] in ("active", "completed"):
-            dl_res = self._run_auto_download_cb(only_tmdb=(tid, sub["tmdb_kind"]))
+            try:
+                dl_res = self._run_auto_download_cb(only_tmdb=(tid, sub["tmdb_kind"]), immediate_start=True)
+            except TypeError:
+                dl_res = self._run_auto_download_cb(only_tmdb=(tid, sub["tmdb_kind"]))
 
         return {
             "tmdb_id": tid,

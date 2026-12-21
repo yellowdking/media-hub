@@ -17,8 +17,9 @@ _DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-_MOVIE_CATEGORIES = ["401", "419", "420", "421", "439", "404", "405"]
-_TV_CATEGORIES = ["402", "403", "435", "438", "404", "405"]
+_MOVIE_CATEGORIES = ["401", "419", "439", "404", "405"]
+_TV_CATEGORIES = ["402", "403", "435", "439", "404", "405"]
+_RAW_DISC_CATEGORIES = frozenset({"420", "421", "438"})
 _CATEGORY_NAMES = {
     "401": "电影",
     "419": "电影",
@@ -34,6 +35,75 @@ _CATEGORY_NAMES = {
 }
 _STRIP_SUBDOMAINS = ("rss.", "api.", "api2.", "kp.", "pt.", "zp.", "next.", "www.")
 _CN_SUB_TEXT_RE = re.compile(r"中字|中文字幕|简繁|简体|繁体|双语|国语|粤语|国配|官字", re.IGNORECASE)
+_NO_CN_SUB_RE = re.compile(r"无中字|暂无中字|无中文字幕|无字幕", re.IGNORECASE)
+
+ALLOWED_MTEAM_OFFICIAL_GROUPS: frozenset[str] = frozenset(
+    {
+        "ADWEB",
+        "ADE",
+        "HHWEB",
+        "HHANCLUB",
+        "UBWEB",
+        "UBITS",
+        "UBTIS",
+        "CHDWEB",
+        "CHD",
+        "CHDBITS",
+        "MWEB",
+        "MTWEB",
+        "MTEAM",
+    }
+)
+_GROUP_TAIL_RE = re.compile(r"-([A-Za-z0-9_@.]+)\s*$")
+_VIDEO_EXT_RE = re.compile(r"\.(?:mkv|mp4|ts|avi|mov|m2ts|webm)$", re.IGNORECASE)
+_HARD_REJECT_SOURCE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:BDMV|BDISO|DVDISO|DVD9|DVD5|ISO|CAM|TS|TC|HDTV)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_REMUX_RE = re.compile(r"(?<![A-Za-z0-9])REMUX(?![A-Za-z0-9])", re.IGNORECASE)
+_WEB_SOURCE_RE = re.compile(r"(?<![A-Za-z0-9])(?:WEB-?DL|WEBRip|WEB)(?![A-Za-z0-9])", re.IGNORECASE)
+_BLURAY_RE = re.compile(r"(?<![A-Za-z0-9])(?:Blu-?Ray|BDRip)(?![A-Za-z0-9])", re.IGNORECASE)
+_ENCODE_CODEC_RE = re.compile(r"(?<![A-Za-z0-9])(?:x264|x265|BDRip)(?![A-Za-z0-9])", re.IGNORECASE)
+_DIY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])DIY(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def _strip_trailing_bracket_sub(name: str) -> str:
+    s = (name or "").strip()
+    if s.endswith("]") and "[" in s:
+        s = s[: s.rfind("[")].strip()
+    return _VIDEO_EXT_RE.sub("", s).strip()
+
+
+def is_allowed_mteam_official_group(name: str) -> bool:
+    """Return True if torrent name ends with an allowlisted Chinese PT official group (blocking DIY)."""
+    clean = _strip_trailing_bracket_sub(name)
+    m = _GROUP_TAIL_RE.search(clean)
+    if not m:
+        return False
+    parts = [re.sub(r"[^A-Za-z0-9]", "", p).upper() for p in m.group(1).split("@")]
+    parts = [p for p in parts if p]
+    if not parts or "DIY" in parts:
+        return False
+    return any(p in ALLOWED_MTEAM_OFFICIAL_GROUPS for p in parts)
+
+
+def is_allowed_mteam_source(name: str, small_descr: str = "", category: str = "") -> bool:
+    """Allow WEB, REMUX, and official BluRay x264/x265 MKV encodes; strictly block raw Blu-ray/DVD discs."""
+    if str(category or "").strip() in _RAW_DISC_CATEGORIES:
+        return False
+    clean = _strip_trailing_bracket_sub(name)
+    if _HARD_REJECT_SOURCE_RE.search(clean):
+        return False
+    if _REMUX_RE.search(clean):
+        return True
+    small_s = (small_descr or "").strip()
+    if "原盘" in clean or ("原盘" in small_s and "REMUX" not in small_s.upper()):
+        return False
+    if _WEB_SOURCE_RE.search(clean):
+        return True
+    if _BLURAY_RE.search(clean) and _ENCODE_CODEC_RE.search(clean) and not _DIY_TOKEN_RE.search(clean):
+        return True
+    return False
 
 
 def extract_mteam_search_teams(feed_url: str) -> list[str]:
@@ -130,6 +200,8 @@ def parse_mteam_search_payload(
     feed_id: int = 0,
     limit: int = 50,
     require_cn_sub: bool = False,
+    official_groups_only: bool = True,
+    exclude_raw_disc: bool = True,
 ) -> list[RssItem]:
     """Parse M-Team /api/torrent/search JSON payload into RssItem entries with live seeders."""
     if not isinstance(payload, dict):
@@ -159,13 +231,19 @@ def parse_mteam_search_payload(
         name = str(row.get("name") or "").strip()
         if not tid or not name or tid in seen_ids:
             continue
-        if require_cn_sub and not _has_mteam_cn_sub(row):
+        small = str(row.get("smallDescr") or "").strip()
+        cat_code = str(row.get("category") or "").strip()
+        if official_groups_only and not is_allowed_mteam_official_group(name):
+            continue
+        if exclude_raw_disc and not is_allowed_mteam_source(name, small, cat_code):
+            continue
+        if _NO_CN_SUB_RE.search(f"{name} {small}"):
+            continue
+        if require_cn_sub and not official_groups_only and not _has_mteam_cn_sub(row):
             continue
         seen_ids.add(tid)
 
-        small = str(row.get("smallDescr") or "").strip()
         full_title = f"{name}[{small}]" if (small and small.lower() not in name.lower()) else name
-        cat_code = str(row.get("category") or "").strip()
         cat_label = _CATEGORY_NAMES.get(cat_code, cat_code)
         try:
             size_bytes = int(row.get("size") or 0)
@@ -267,16 +345,13 @@ class MTeamSearchClient:
         else:
             categories = []
 
-        teams = extract_mteam_search_teams(feed_url)
         body: dict[str, Any] = {
             "keyword": kw,
             "categories": categories,
             "pageNumber": 1,
-            "pageSize": min(100, max(20, int(limit))),
+            "pageSize": min(100, max(50, int(limit))),
             "visible": 1,
         }
-        if teams:
-            body["teams"] = teams
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
@@ -295,5 +370,6 @@ class MTeamSearchClient:
             api_origin=api_origin,
             feed_id=feed_id,
             limit=limit,
-            require_cn_sub=not bool(teams),
+            official_groups_only=True,
+            exclude_raw_disc=True,
         )
