@@ -380,14 +380,31 @@ class RenamerService:
                     local_res = lr
                     break
             if resolved_tid is not None and local_res.get("tmdb_id") and int(local_res["tmdb_id"]) != resolved_tid:
-                logger.warning(
-                    "下载前重命名拦截 TMDB 错位 (%s): 传入 %s，片名匹配 %s，已自动纠正",
-                    t_name,
-                    resolved_tid,
-                    local_res["tmdb_id"],
-                )
-                resolved_tid = int(local_res["tmdb_id"])
-                resolved_title = str(local_res.get("title") or t_name)
+                known_matches_torrent = False
+                cat_repo = getattr(self.tmdb_resolver, "catalog_repo", None)
+                if cat_repo is not None:
+                    known_refs: list[str] = []
+                    for tk in ("tv", "movie"):
+                        krow = cat_repo.get(resolved_tid, tk)
+                        if krow:
+                            known_refs.extend(
+                                [
+                                    str(krow.get("title") or ""),
+                                    str(krow.get("original_title") or ""),
+                                    *(str(a or "") for a in (krow.get("aliases") or [])),
+                                ]
+                            )
+                    if known_refs:
+                        known_matches_torrent = self._titles_consistent_with_torrent(cand_texts, known_refs)
+                if not known_matches_torrent:
+                    logger.warning(
+                        "下载前重命名拦截 TMDB 错位 (%s): 传入 %s，片名匹配 %s，已自动纠正",
+                        t_name,
+                        resolved_tid,
+                        local_res["tmdb_id"],
+                    )
+                    resolved_tid = int(local_res["tmdb_id"])
+                    resolved_title = str(local_res.get("title") or t_name)
 
         if tmdb_enabled and tmdb_dir_ok and resolved_tid is None:
             if local_res.get("confident") and local_res.get("tmdb_id"):

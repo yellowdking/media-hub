@@ -60,7 +60,7 @@ _SE_RANGE_RE = re.compile(
 )
 _SEASON_ONLY_RE = re.compile(r"(?<![A-Za-z0-9])S(\d{1,2})(?![A-Za-z0-9])", re.IGNORECASE)
 _EP_ONLY_RE = re.compile(
-    r"(?<![A-Za-z0-9])EP?(\d{1,4})(?:\s*[-~]\s*EP?(\d{1,4}))?(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])EP?(\d{1,4})(?:\s*[-~]\s*(?:EP?)?(\d{1,4}))?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _CN_SE_RE = re.compile(r"第\s*(\d{1,2})\s*季\s*第\s*(\d{1,8})(?:\s*[-~至到]\s*第?\s*(\d{1,8}))?\s*[集期话]")

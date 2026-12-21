@@ -6,7 +6,7 @@ import hashlib
 import re
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -17,6 +17,8 @@ _DESKTOP_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _DETAILS_ID_RE = re.compile(r"details\.php\?(?:[^\"'#]*&)?id=(\d+)", re.IGNORECASE)
+_RSS_TEAM_PARAM_RE = re.compile(r"^tea(?:m)?(\d+)$", re.IGNORECASE)
+_RSS_TAG_PARAM_RE = re.compile(r"^tag(\d+)$", re.IGNORECASE)
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB)\s*$", re.IGNORECASE)
 _INT_RE = re.compile(r"^\s*(\d[\d,]*)\s*$")
 _DATETIME_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\b")
@@ -414,18 +416,51 @@ def parse_nexusphp_torrents_html(
     return items
 
 
+def extract_nexusphp_search_filters(feed_url: str) -> list[tuple[str, str]]:
+    """Inherit team/tag filter parameters from a NexusPHP RSS URL (tea20=1 -> team20=1, tag3=1 -> tag3=1)."""
+    raw = (feed_url or "").strip()
+    if not raw:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for k, v in parse_qsl(urlsplit(raw).query, keep_blank_values=False):
+        if str(v).strip() not in ("1", "true", "True"):
+            continue
+        m_team = _RSS_TEAM_PARAM_RE.match(k)
+        if m_team:
+            nk = f"team{m_team.group(1)}"
+            if nk not in seen:
+                seen.add(nk)
+                out.append((nk, "1"))
+            continue
+        m_tag = _RSS_TAG_PARAM_RE.match(k)
+        if m_tag:
+            nk = f"tag{m_tag.group(1)}"
+            if nk not in seen:
+                seen.add(nk)
+                out.append((nk, "1"))
+    return out
+
+
 class NexusPhpSearchClient:
     """Search NexusPHP torrents.php pages using a per-feed site Cookie."""
 
     @staticmethod
-    def build_search_url(site_origin: str, keyword: str, *, incldead: int = 0) -> str:
+    def build_search_url(
+        site_origin: str,
+        keyword: str,
+        *,
+        incldead: int = 0,
+        extra_params: list[tuple[str, str]] | None = None,
+    ) -> str:
         origin = (site_origin or "").strip().rstrip("/")
         kw = (keyword or "").strip()
         if not origin or not kw:
             return ""
+        extra_qs = f"&{urlencode(extra_params)}" if extra_params else ""
         return (
             f"{origin}/torrents.php?incldead={int(incldead)}&spstate=0"
-            f"&search={quote(kw)}&search_area=0&search_mode=0"
+            f"{extra_qs}&search={quote(kw)}&search_area=0&search_mode=0"
         )
 
     def search(
@@ -435,6 +470,7 @@ class NexusPhpSearchClient:
         *,
         cookie: str,
         feed_id: int = 0,
+        feed_url: str = "",
         proxy: str | None = None,
         limit: int = 50,
         timeout: float = 20.0,
@@ -442,7 +478,8 @@ class NexusPhpSearchClient:
         clean_cookie = normalize_cookie_header(cookie)
         if not clean_cookie:
             raise ValueError("未配置站点 Cookie")
-        url = self.build_search_url(site_origin, keyword)
+        extra_params = extract_nexusphp_search_filters(feed_url)
+        url = self.build_search_url(site_origin, keyword, extra_params=extra_params)
         if not url:
             return []
         origin = site_origin.strip().rstrip("/")

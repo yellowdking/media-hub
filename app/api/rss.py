@@ -277,6 +277,7 @@ def test_feed_cookie_search(
                 kw,
                 api_key=cookie,
                 feed_id=feed_id,
+                feed_url=str(feed.get("url") or ""),
                 proxy=proxy or None,
                 tmdb_kind="",
                 limit=10,
@@ -287,6 +288,7 @@ def test_feed_cookie_search(
                 kw,
                 cookie=cookie,
                 feed_id=feed_id,
+                feed_url=str(feed.get("url") or ""),
                 proxy=proxy or None,
                 limit=10,
             )

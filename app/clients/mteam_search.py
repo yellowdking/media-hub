@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import httpx
 
@@ -32,6 +33,39 @@ _CATEGORY_NAMES = {
     "405": "动漫",
 }
 _STRIP_SUBDOMAINS = ("rss.", "api.", "api2.", "kp.", "pt.", "zp.", "next.", "www.")
+_CN_SUB_TEXT_RE = re.compile(r"中字|中文字幕|简繁|简体|繁体|双语|国语|粤语|国配|官字", re.IGNORECASE)
+
+
+def extract_mteam_search_teams(feed_url: str) -> list[str]:
+    """Inherit teams filter parameter(s) from an M-Team RSS URL (e.g. teams=44 -> ['44'])."""
+    raw = (feed_url or "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    for k, v in parse_qsl(urlsplit(raw).query, keep_blank_values=False):
+        if k.lower() in ("teams", "team"):
+            for part in str(v).split(","):
+                tok = part.strip()
+                if tok and tok not in out:
+                    out.append(tok)
+    return out
+
+
+def _has_mteam_cn_sub(row: dict[str, Any]) -> bool:
+    """Return True if an M-Team search item carries a Chinese subtitle tag or explicit CJK subtitle hint."""
+    labels_new = row.get("labelsNew")
+    if isinstance(labels_new, list):
+        for lb in labels_new:
+            s = str(lb or "").strip().lower()
+            if s in ("c1", "中字", "中文字幕", "cn", "chs", "cht") or "中字" in s or "国语" in s or "国配" in s:
+                return True
+    try:
+        if int(row.get("labels") or 0) & 4:
+            return True
+    except (TypeError, ValueError):
+        pass
+    text = f"{row.get('name') or ''} {row.get('smallDescr') or ''}"
+    return bool(_CN_SUB_TEXT_RE.search(text))
 
 
 class MTeamAuthError(CookieExpiredError):
@@ -95,6 +129,7 @@ def parse_mteam_search_payload(
     api_origin: str,
     feed_id: int = 0,
     limit: int = 50,
+    require_cn_sub: bool = False,
 ) -> list[RssItem]:
     """Parse M-Team /api/torrent/search JSON payload into RssItem entries with live seeders."""
     if not isinstance(payload, dict):
@@ -123,6 +158,8 @@ def parse_mteam_search_payload(
         tid = str(row.get("id") or "").strip()
         name = str(row.get("name") or "").strip()
         if not tid or not name or tid in seen_ids:
+            continue
+        if require_cn_sub and not _has_mteam_cn_sub(row):
             continue
         seen_ids.add(tid)
 
@@ -209,6 +246,7 @@ class MTeamSearchClient:
         *,
         api_key: str,
         feed_id: int = 0,
+        feed_url: str = "",
         proxy: str | None = None,
         tmdb_kind: str = "tv",
         limit: int = 50,
@@ -229,13 +267,16 @@ class MTeamSearchClient:
         else:
             categories = []
 
-        body = {
+        teams = extract_mteam_search_teams(feed_url)
+        body: dict[str, Any] = {
             "keyword": kw,
             "categories": categories,
             "pageNumber": 1,
             "pageSize": min(100, max(20, int(limit))),
             "visible": 1,
         }
+        if teams:
+            body["teams"] = teams
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
@@ -249,4 +290,10 @@ class MTeamSearchClient:
                 raise MTeamAuthError("M-Team API Key 无效或已过期")
             resp.raise_for_status()
             payload = resp.json()
-        return parse_mteam_search_payload(payload, api_origin=api_origin, feed_id=feed_id, limit=limit)
+        return parse_mteam_search_payload(
+            payload,
+            api_origin=api_origin,
+            feed_id=feed_id,
+            limit=limit,
+            require_cn_sub=not bool(teams),
+        )

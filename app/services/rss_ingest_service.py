@@ -531,6 +531,7 @@ class RssIngestService:
                             q_word,
                             api_key=cookie,
                             feed_id=int(feed["id"]),
+                            feed_url=str(feed.get("url") or ""),
                             proxy=proxy or None,
                             tmdb_kind=tmdb_kind,
                         )
@@ -563,6 +564,7 @@ class RssIngestService:
                             q_word,
                             cookie=cookie,
                             feed_id=int(feed["id"]),
+                            feed_url=str(feed.get("url") or ""),
                             proxy=proxy or None,
                         )
                         feed_ok = True
