@@ -203,6 +203,9 @@ class AutoDownloadPlanner:
                 if now < exp:
                     return True
                 self._slow_titles.pop(rt, None)
+            has_failed = getattr(self.downloads_repo, "has_recent_failed_title", None)
+            if callable(has_failed) and has_failed(rt, within_seconds=_SLOW_CANDIDATE_TTL_SEC):
+                return True
         return False
 
     def _global_proxy(self) -> str:
@@ -1456,7 +1459,19 @@ class AutoDownloadPlanner:
                         ),
                         reverse=True,
                     )
-                    best_pack = cands[0]
+                    best_pack = None
+                    for cand_pack in cands:
+                        if self._has_already_pushed(
+                            cand_pack[1]["raw_title"],
+                            guid_key=str(cand_pack[1].get("guid_key") or ""),
+                            include_dry_run=dry_run,
+                        ):
+                            skipped_dup += 1
+                            continue
+                        best_pack = cand_pack
+                        break
+                    if best_pack is None:
+                        continue
                     pml, prow, pparsed, psp, peps, exact_cnt, eff_pack_gb = best_pack
                     if exact_cnt and eff_pack_gb > 0:
                         pparsed.per_episode_gb = eff_pack_gb
@@ -1661,26 +1676,6 @@ class AutoDownloadPlanner:
                         ),
                         reverse=True,
                     )
-                    best_ml, best_row, best_parsed, best_sp = cands[0]
-
-                    if (
-                        target_plat
-                        and best_ml == 1
-                        and best_sp.platform.lower() != target_plat
-                        and ms in active_plat_seasons
-                    ):
-                        raw_pub = str(best_row.get("pub_date") or "").strip()
-                        if raw_pub:
-                            try:
-                                pub_dt = parsedate_to_datetime(raw_pub)
-                                if pub_dt.tzinfo is None:
-                                    pub_dt = pub_dt.replace(tzinfo=timezone.utc)
-                                age_sec = now_utc_ts - pub_dt.astimezone(timezone.utc).timestamp()
-                                if 0 <= age_sec < 5400:
-                                    continue
-                            except Exception:
-                                pass
-
                     if ep_part:
                         qb_e = self._qb_part_inv.get((tid, tkind, ms, me, ep_part)) or qb_inv.get((tid, tkind, ms, -1))
                         cand_dl = dl_best.get((tid, tkind, ms, me))
@@ -1696,32 +1691,59 @@ class AutoDownloadPlanner:
                         emby_ep = emby_eps.get((ms, me))
                         in_emby_ep = emby_ep is not None
 
-                    action, _ = evaluate_episode_action(
-                        cand_match_level=best_ml,
-                        cand_tier=best_sp.tier,
-                        cand_score=best_sp.score,
-                        cand_gb=best_parsed.per_episode_gb,
-                        cand_res=best_sp.resolution,
-                        cand_label=best_sp.label,
-                        qb_entry=qb_e,
-                        in_emby=in_emby_ep,
-                        emby_ep=emby_ep,
-                        dl_rec=dl_rec,
-                        sub=sub,
-                        cand_is_hfr=best_sp.is_hfr,
-                        cand_source=best_sp.source,
-                        cand_is_hdr=best_sp.is_hdr,
-                    )
-                    if action not in ("download", "upgrade"):
+                    chosen_cand: tuple[int, dict[str, Any], ParsedTorrent, SpecProfile, str] | None = None
+                    waiting_target_plat = False
+                    for cand_ml, cand_row, cand_parsed, cand_sp in cands:
+                        if (
+                            target_plat
+                            and cand_ml == 1
+                            and cand_sp.platform.lower() != target_plat
+                            and ms in active_plat_seasons
+                        ):
+                            raw_pub = str(cand_row.get("pub_date") or "").strip()
+                            if raw_pub:
+                                try:
+                                    pub_dt = parsedate_to_datetime(raw_pub)
+                                    if pub_dt.tzinfo is None:
+                                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                                    age_sec = now_utc_ts - pub_dt.astimezone(timezone.utc).timestamp()
+                                    if 0 <= age_sec < 5400:
+                                        waiting_target_plat = True
+                                        break
+                                except Exception:
+                                    pass
+
+                        cand_action, _ = evaluate_episode_action(
+                            cand_match_level=cand_ml,
+                            cand_tier=cand_sp.tier,
+                            cand_score=cand_sp.score,
+                            cand_gb=cand_parsed.per_episode_gb,
+                            cand_res=cand_sp.resolution,
+                            cand_label=cand_sp.label,
+                            qb_entry=qb_e,
+                            in_emby=in_emby_ep,
+                            emby_ep=emby_ep,
+                            dl_rec=dl_rec,
+                            sub=sub,
+                            cand_is_hfr=cand_sp.is_hfr,
+                            cand_source=cand_sp.source,
+                            cand_is_hdr=cand_sp.is_hdr,
+                        )
+                        if cand_action not in ("download", "upgrade"):
+                            continue
+                        if self._has_already_pushed(
+                            cand_row["raw_title"],
+                            guid_key=str(cand_row.get("guid_key") or ""),
+                            include_dry_run=dry_run,
+                        ):
+                            skipped_dup += 1
+                            continue
+                        chosen_cand = (cand_ml, cand_row, cand_parsed, cand_sp, cand_action)
+                        break
+
+                    if waiting_target_plat or chosen_cand is None:
                         continue
-                    if self._has_already_pushed(
-                        best_row["raw_title"],
-                        guid_key=str(best_row.get("guid_key") or ""),
-                        include_dry_run=dry_run,
-                    ):
-                        skipped_dup += 1
-                        covered_episodes.add((ms, me, ep_part))
-                        continue
+                    best_ml, best_row, best_parsed, best_sp, action = chosen_cand
 
                     if best_parsed.episodes:
                         raw_best_s = int(best_parsed.season or 1)

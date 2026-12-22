@@ -1323,6 +1323,30 @@ class DownloadsRepo:
             ).fetchone()
         return row is not None
 
+    def has_recent_failed_title(self, raw_title: str, *, within_seconds: float = 86400.0) -> bool:
+        """Return True if the latest download record for raw_title failed within within_seconds."""
+        clean = (raw_title or "").strip()
+        if not clean:
+            return False
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status, updated_at, created_at FROM download_records WHERE raw_title = ? ORDER BY id DESC LIMIT 1",
+                (clean,),
+            ).fetchone()
+        if not row or row["status"] != "failed":
+            return False
+        raw_ts = str(row["updated_at"] or row["created_at"] or "").strip()
+        if not raw_ts:
+            return False
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        age = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+        return age < max(60.0, float(within_seconds))
+
     def count_upgrades_by_tmdb(self) -> dict[tuple[int, str], int]:
         with self.db.transaction() as conn:
             rows = conn.execute(

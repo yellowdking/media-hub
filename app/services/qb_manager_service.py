@@ -877,14 +877,25 @@ class QbManagerService:
             return False
 
         first_slow_ts, ref_prog = prev
-        if prog > ref_prog + 0.01:
+        elapsed = now_ts - first_slow_ts
+        if elapsed < SLOW_FAILOVER_SECONDS:
+            return False
+
+        total_size = int(getattr(torrent, "total_size", 0) or getattr(torrent, "size", 0) or 0)
+        prog_delta = max(0.0, prog - ref_prog)
+        if total_size > 0:
+            avg_bps = (prog_delta * total_size) / max(elapsed, 1.0)
+            if avg_bps >= SLOW_SPEED_THRESHOLD_BPS:
+                if dlspeed < SLOW_SPEED_THRESHOLD_BPS:
+                    self._slow_dl_since[slow_key] = (now_ts, prog)
+                else:
+                    self._slow_dl_since.pop(slow_key, None)
+                return False
+        elif prog_delta > 0.10:
             if dlspeed < SLOW_SPEED_THRESHOLD_BPS:
                 self._slow_dl_since[slow_key] = (now_ts, prog)
             else:
                 self._slow_dl_since.pop(slow_key, None)
-            return False
-
-        if (now_ts - first_slow_ts) < SLOW_FAILOVER_SECONDS:
             return False
 
         tid = int(dl_rec["tmdb_id"])
