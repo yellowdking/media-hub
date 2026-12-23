@@ -587,7 +587,7 @@ class TmdbResolver:
                         break
 
         _run_queries(search_queries)
-        if not pool and search_year is not None:
+        if not pool and is_movie and search_year is not None:
             _run_queries([(q, None) for q, _ in search_queries])
 
         if not pool:
