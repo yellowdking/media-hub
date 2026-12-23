@@ -183,7 +183,12 @@ class TmdbResolver:
         en_variants = {norm_en, cls._strip_latin_article(norm_en)}
         for ev in en_variants:
             for ln in latin_norms:
-                if ev == ln or (len(ev) >= 4 and len(ln) >= 4 and (ev in ln or ln in ev)):
+                if ev == ln or (
+                    len(ev) >= 4
+                    and len(ln) >= 4
+                    and min(len(ev), len(ln)) / max(len(ev), len(ln)) >= 0.7
+                    and (ev in ln or ln in ev)
+                ):
                     return False
         return True
 
@@ -300,9 +305,15 @@ class TmdbResolver:
                         parsed.year
                         and cat_year
                         and abs(int(cat_year) - int(parsed.year)) > 1
-                        and not (mp.get("source") == "manual" and int(cat_year) <= int(parsed.year))
-                        and not (season >= 2 and int(cat_year) <= int(parsed.year))
-                        and not (season == 1 and max_ep >= 25 and int(cat_year) <= int(parsed.year))
+                        and (
+                            mk == "movie"
+                            or is_movie
+                            or (
+                                not (mp.get("source") == "manual" and int(cat_year) <= int(parsed.year))
+                                and not (season >= 2 and int(cat_year) <= int(parsed.year))
+                                and not (season == 1 and max_ep >= 25 and int(cat_year) <= int(parsed.year))
+                            )
+                        )
                     ):
                         continue
                     eff_cat = (
@@ -487,21 +498,26 @@ class TmdbResolver:
             fallback_raw=top_raw,
             extra_aliases=safe_extra_aliases,
         )
+        saved_yr = saved.get("year")
         for q in [cn_list[0] if cn_list else "", en_title, saved["title"], saved["original_title"]]:
             if not is_valid_title_alias(q):
                 continue
             nk = norm_title(q)
             if nk:
-                self.mappings_repo.upsert(
-                    norm_key=nk,
-                    tmdb_id=saved["tmdb_id"],
-                    tmdb_kind=saved["tmdb_kind"],
-                    category=saved["category"],
-                    tmdb_name=saved["title"],
-                    title_cn=cn_list[0] if cn_list else saved["title"],
-                    title_en=en_title or saved["original_title"],
-                    source="auto",
-                )
+                keys_to_save = [nk]
+                if saved["tmdb_kind"] == "movie" and saved_yr:
+                    keys_to_save.append(f"{nk}:{saved_yr}")
+                for save_k in keys_to_save:
+                    self.mappings_repo.upsert(
+                        norm_key=save_k,
+                        tmdb_id=saved["tmdb_id"],
+                        tmdb_kind=saved["tmdb_kind"],
+                        category=saved["category"],
+                        tmdb_name=saved["title"],
+                        title_cn=cn_list[0] if cn_list else saved["title"],
+                        title_en=en_title or saved["original_title"],
+                        source="auto",
+                    )
         self.refresh_indexes()
         return {
             "confident": True,

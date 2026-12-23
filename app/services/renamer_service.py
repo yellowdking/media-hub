@@ -19,7 +19,7 @@ from app.db.repositories import (
     SettingsRepo,
     TmdbMappingsRepo,
 )
-from app.domain.models import RenameRuleConfig, norm_title
+from app.domain.models import ParsedTorrent, RenameRuleConfig, norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import (
     SUB_EXTS,
@@ -245,6 +245,19 @@ class RenamerService:
         na, nb = norm_title(a), norm_title(b)
         return bool(na and nb and na == nb)
 
+    @staticmethod
+    def _years_compatible(a: ParsedTorrent, b: ParsedTorrent) -> bool:
+        if not a.year or not b.year:
+            return True
+        if abs(int(a.year) - int(b.year)) <= 1:
+            return True
+        if a.media_type != "movie" and b.media_type != "movie":
+            if int(a.season or 1) >= 2 or int(b.season or 1) >= 2:
+                return True
+            if max(a.episodes or [0]) >= 25 or max(b.episodes or [0]) >= 25:
+                return True
+        return False
+
     def _resolve_media_entry(
         self,
         entry_name: str,
@@ -267,6 +280,8 @@ class RenamerService:
             if not tid:
                 continue
             dp = parse_torrent_title(dl.get("raw_title") or "")
+            if not self._years_compatible(parsed_entry, dp):
+                continue
             d_names = [dl.get("title") or "", dp.title_cn, dp.title_en, dp.main_title]
             if any(self._match_titles(ec, dn) for ec in entry_cands for dn in d_names if dn):
                 return int(tid), dl.get("title") or entry_name
@@ -278,6 +293,8 @@ class RenamerService:
                 site_name=item.get("feed_name", ""),
                 rss_category=item.get("rss_category", ""),
             )
+            if not self._years_compatible(parsed_entry, rp):
+                continue
             r_names = [rp.main_title, *rp.all_title_candidates]
             if any(self._match_titles(ec, rn) for ec in entry_cands for rn in r_names if rn):
                 if item.get("tmdb_id"):

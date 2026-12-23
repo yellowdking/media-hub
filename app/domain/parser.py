@@ -561,7 +561,7 @@ def is_non_video_title(raw_title: str, rss_category: str = "") -> bool:
     return bool(_NON_VIDEO_MARKER_RE.search(raw_title or "") or _NON_VIDEO_CAT_RE.search(rss_category or ""))
 
 
-def _extract_cn_aliases(subtitle: str) -> list[str]:
+def _extract_cn_aliases(subtitle: str, *, is_movie: bool = False) -> list[str]:
     if not subtitle:
         return []
     work = _REGION_PREFIX_RE.sub("", subtitle.strip())
@@ -638,9 +638,10 @@ def _extract_cn_aliases(subtitle: str) -> list[str]:
                 and first_chunk not in aliases
             ):
                 aliases.append(first_chunk)
-        no_num = re.sub(r"(?<=\D)([2-9]|1\d)$", "", cleaned).strip()
-        if no_num and no_num != cleaned and is_valid_title_alias(no_num) and no_num not in aliases:
-            aliases.append(no_num)
+        if not is_movie:
+            no_num = re.sub(r"(?<=\D)([2-9]|1\d)$", "", cleaned).strip()
+            if no_num and no_num != cleaned and is_valid_title_alias(no_num) and no_num not in aliases:
+                aliases.append(no_num)
     return aliases
 
 
@@ -790,7 +791,7 @@ def _cached_parse_torrent(
                 elif 2 <= tot_n <= 200:
                     pack_episode_count = tot_n
 
-    cn_aliases = _extract_cn_aliases(subtitle_clean)
+    cn_aliases = _extract_cn_aliases(subtitle_clean, is_movie=(media_type == "movie"))
     if not cn_aliases:
         lead_cn = _extract_leading_cn(main_title)
         if lead_cn and is_valid_title_alias(lead_cn):
