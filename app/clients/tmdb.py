@@ -44,8 +44,16 @@ class TmdbClient:
         except Exception as exc:
             return False, 0, str(exc)
 
-    def search_tv(self, query: str, year: int | None = None) -> list[dict[str, Any]]:
+    def search_tv(
+        self,
+        query: str,
+        year: int | None = None,
+        *,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"query": query, "include_adult": "false"}
+        if language:
+            params["language"] = language
         if year:
             params["first_air_date_year"] = year
         results = (self._get("/search/tv", params)).get("results") or []
@@ -54,8 +62,16 @@ class TmdbClient:
             results = (self._get("/search/tv", params)).get("results") or []
         return results
 
-    def search_movie(self, query: str, year: int | None = None) -> list[dict[str, Any]]:
+    def search_movie(
+        self,
+        query: str,
+        year: int | None = None,
+        *,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"query": query, "include_adult": "false"}
+        if language:
+            params["language"] = language
         if year:
             params["primary_release_year"] = year
         results = (self._get("/search/movie", params)).get("results") or []

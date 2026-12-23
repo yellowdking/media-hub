@@ -221,3 +221,61 @@ def test_movie_year_mapping_and_api_search_tolerate_2_year_drift(
     assert res_api_far["confident"] is False
     assert res_api_far["tmdb_id"] is None
 
+
+def test_english_only_filename_for_non_latin_movie_verifies_via_en_us_title(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AUTH_PASSWORD", "")
+    app = create_app(start_scheduler=False)
+    c = app.state.container
+
+    class _FakeTmdbNonLatin:
+        def search_tv(self, query: str, year: int | None = None, *, language: str | None = None) -> list[dict[str, Any]]:
+            return []
+
+        def search_movie(self, query: str, year: int | None = None, *, language: str | None = None) -> list[dict[str, Any]]:
+            if language == "en-US":
+                return [
+                    {
+                        "id": 10451,
+                        "title": "Eat Drink Man Woman",
+                        "original_title": "飲食男女",
+                        "release_date": "1994-08-03",
+                        "genre_ids": [35, 18, 10749],
+                        "popularity": 4.2,
+                    }
+                ]
+            return [
+                {
+                    "id": 10451,
+                    "title": "饮食男女",
+                    "original_title": "飲食男女",
+                    "release_date": "1994-08-03",
+                    "genre_ids": [35, 18, 10749],
+                    "popularity": 4.2,
+                }
+            ]
+
+        def get_movie_details(self, tmdb_id: int) -> dict[str, Any]:
+            return {
+                "id": tmdb_id,
+                "title": "饮食男女",
+                "original_title": "飲食男女",
+                "release_date": "1994-08-03",
+                "genres": [{"id": 18, "name": "剧情"}],
+                "status": "Released",
+                "alternative_titles": {"titles": [{"title": "Eat Drink Man Woman"}]},
+            }
+
+    monkeypatch.setattr(c.tmdb_resolver, "get_tmdb_client", lambda: _FakeTmdbNonLatin())
+
+    # Bare manual English torrent without Chinese title (media_type="unknown") -> auto-identifies as movie 10451!
+    p = parse_torrent_title("Eat.Drink.Man.Woman.1994.1080p.BluRay.Remux.AVC.FLAC.2.0-ADE")
+    res = c.tmdb_resolver.resolve_parsed(p, allow_api=True)
+    assert res["confident"] is True
+    assert res["tmdb_id"] == 10451
+    assert res["tmdb_kind"] == "movie"
+    assert res["title"] == "饮食男女"
+
+

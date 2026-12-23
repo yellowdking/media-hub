@@ -593,6 +593,36 @@ class TmdbResolver:
         if not pool:
             return False, []
 
+        # When an English filename hits non-Latin-origin TMDB entries (e.g. Eat Drink Man Woman -> 饮食男女/飲食男女),
+        # zh-CN search only returns localized Chinese + native script titles. Fetch en-US localized titles once to verify.
+        en_localized_by_id: dict[int, str] = {}
+        if norm_en and en_hit_ids and self._is_pure_latin_title(en_title):
+            needs_en_verify = any(
+                rid in en_hit_ids
+                and not self._is_pure_latin_title(
+                    (pool[rid].get("original_title" if is_movie else "original_name") or "").strip()
+                )
+                and norm_title((pool[rid].get("title" if is_movie else "name") or "").strip()) != norm_en
+                for rid in en_hit_ids
+                if rid in pool
+            )
+            if needs_en_verify:
+                try:
+                    en_res = (
+                        tmdb.search_movie(en_title, year=search_year, language="en-US")
+                        if is_movie
+                        else tmdb.search_tv(en_title, year=search_year, language="en-US")
+                    )
+                    for er in en_res[:8]:
+                        er_id = int(er["id"])
+                        er_name = (er.get("title" if is_movie else "name") or "").strip()
+                        if er_name:
+                            en_localized_by_id[er_id] = er_name
+                except TypeError:
+                    pass
+                except Exception as exc:
+                    logger.debug("TMDB en-US 标题复核失败 (%s/%s): %s", target_kind, en_title, exc)
+
         scored: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
         for rid, r in pool.items():
             name = (r.get("title" if is_movie else "name") or "").strip()
@@ -603,6 +633,7 @@ class TmdbResolver:
 
             n_name = norm_title(name)
             n_orig = norm_title(orig)
+            n_en_loc = norm_title(en_localized_by_id.get(rid, ""))
             pts = 0
             title_pts = 0
 
@@ -618,7 +649,7 @@ class TmdbResolver:
                 title_pts += 30
 
             if norm_en:
-                if norm_en == n_orig or norm_en == n_name:
+                if norm_en == n_orig or norm_en == n_name or (n_en_loc and norm_en == n_en_loc):
                     title_pts += 60
                 elif len(norm_en) >= 4 and (
                     (
@@ -630,6 +661,11 @@ class TmdbResolver:
                         len(n_name) >= 4
                         and min(len(norm_en), len(n_name)) / max(len(norm_en), len(n_name)) >= 0.5
                         and (norm_en in n_name or n_name in norm_en)
+                    )
+                    or (
+                        len(n_en_loc) >= 4
+                        and min(len(norm_en), len(n_en_loc)) / max(len(norm_en), len(n_en_loc)) >= 0.7
+                        and (norm_en in n_en_loc or n_en_loc in norm_en)
                     )
                 ):
                     title_pts += 25
@@ -731,7 +767,9 @@ class TmdbResolver:
             origin_country=origin_country,
             original_language=original_language,
         )
-        alt = [a.get("title") for a in ((details.get("alternative_titles") or {}).get("results") or []) if a.get("title")]
+        alt_block = details.get("alternative_titles") or {}
+        alt_items = (alt_block.get("titles") or []) if is_movie else (alt_block.get("results") or [])
+        alt = [a.get("title") for a in alt_items if a.get("title")]
         safe_extra = [a for a in (extra_aliases or []) if is_valid_title_alias(a)]
         aliases = [a for a in dict.fromkeys([title, orig, *safe_extra, *alt]) if a]
         status = details.get("status") or ""
