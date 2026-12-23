@@ -215,6 +215,9 @@ class TmdbResolver:
             exact_yr = [r for r in rows if r.get("year") and abs(int(r["year"]) - year) <= 1]
             if len(exact_yr) == 1:
                 return exact_yr[0]
+            near_yr = [r for r in rows if r.get("year") and abs(int(r["year"]) - year) <= 2]
+            if len(near_yr) == 1:
+                return near_yr[0]
             if season >= 2:
                 prior = [r for r in rows if r.get("year") and int(r["year"]) <= year]
                 if len(prior) == 1:
@@ -263,30 +266,39 @@ class TmdbResolver:
         tmdb_kind = "movie" if is_movie else "tv"
 
         with self._lock:
-            # 1. Learned mappings (year-qualified key first, then bare normalized title)
+            # 1. Learned mappings (year-qualified key first with ±2 year tolerance, then bare normalized title)
             if parsed.year:
-                for nq in norm_all:
-                    mp = self._mappings.get(f"{nq}:{parsed.year}")
-                    if mp and mp.get("tmdb_id"):
-                        tid = int(mp["tmdb_id"])
-                        mk = mp.get("tmdb_kind") or tmdb_kind
-                        cat_row = self._catalog.get((tid, mk))
-                        eff_cat = (
-                            mp["category"]
-                            if mp.get("source") == "manual" and mp.get("category")
-                            else (cat_row or {}).get("category") or mp.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv")
-                        )
-                        return {
-                            "confident": True,
-                            "tmdb_id": tid,
-                            "tmdb_kind": mk,
-                            "category": eff_cat,
-                            "title": (cat_row or {}).get("title") or mp.get("tmdb_name") or mp.get("title_cn") or queries[0],
-                            "poster_path": (cat_row or {}).get("poster_path") or "",
-                            "source": f"mapping:{mp.get('source', 'manual')}",
-                            "reason": "",
-                            "candidates": [],
-                        }
+                for dy in (0, -1, 1, -2, 2):
+                    probe_yr = int(parsed.year) + dy
+                    for nq in norm_all:
+                        mp = self._mappings.get(f"{nq}:{probe_yr}")
+                        if mp and mp.get("tmdb_id"):
+                            tid = int(mp["tmdb_id"])
+                            mk = mp.get("tmdb_kind") or tmdb_kind
+                            cat_row = self._catalog.get((tid, mk))
+                            if (
+                                dy != 0
+                                and mp.get("source") != "manual"
+                                and nq != norm_en
+                                and self._latin_title_conflicts(norm_en, cat_row)
+                            ):
+                                continue
+                            eff_cat = (
+                                mp["category"]
+                                if mp.get("source") == "manual" and mp.get("category")
+                                else (cat_row or {}).get("category") or mp.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv")
+                            )
+                            return {
+                                "confident": True,
+                                "tmdb_id": tid,
+                                "tmdb_kind": mk,
+                                "category": eff_cat,
+                                "title": (cat_row or {}).get("title") or mp.get("tmdb_name") or mp.get("title_cn") or queries[0],
+                                "poster_path": (cat_row or {}).get("poster_path") or "",
+                                "source": f"mapping:{mp.get('source', 'manual')}",
+                                "reason": "",
+                                "candidates": [],
+                            }
             max_ep = max(parsed.episodes or [0])
             for nq in norm_all:
                 mp = self._mappings.get(nq)
@@ -304,7 +316,7 @@ class TmdbResolver:
                     if (
                         parsed.year
                         and cat_year
-                        and abs(int(cat_year) - int(parsed.year)) > 1
+                        and abs(int(cat_year) - int(parsed.year)) > 2
                         and (
                             mk == "movie"
                             or is_movie
@@ -554,24 +566,29 @@ class TmdbResolver:
         if en_title and en_title not in cn_list:
             search_queries.append((en_title, search_year))
 
-        for q, yr in search_queries:
-            try:
-                raw_res = tmdb.search_movie(q, year=yr) if is_movie else tmdb.search_tv(q, year=yr)
-            except Exception as exc:
-                logger.warning("TMDB 搜索失败 (%s/%s): %s", target_kind, q, exc)
-                continue
-            is_en_q = q == en_title and q not in cn_list
-            for r in raw_res[:6]:
-                rid = int(r["id"])
-                if is_en_q:
-                    en_hit_ids.add(rid)
-                if rid not in pool:
-                    pool[rid] = r
-            if len(pool) == 1 and q in cn_list:
-                only_r = next(iter(pool.values()))
-                only_name = (only_r.get("title" if is_movie else "name") or "").strip()
-                if norm_title(only_name) == norm_title(q):
-                    break
+        def _run_queries(q_list: list[tuple[str, int | None]]) -> None:
+            for q, yr in q_list:
+                try:
+                    raw_res = tmdb.search_movie(q, year=yr) if is_movie else tmdb.search_tv(q, year=yr)
+                except Exception as exc:
+                    logger.warning("TMDB 搜索失败 (%s/%s): %s", target_kind, q, exc)
+                    continue
+                is_en_q = q == en_title and q not in cn_list
+                for r in raw_res[:6]:
+                    rid = int(r["id"])
+                    if is_en_q:
+                        en_hit_ids.add(rid)
+                    if rid not in pool:
+                        pool[rid] = r
+                if len(pool) == 1 and q in cn_list:
+                    only_r = next(iter(pool.values()))
+                    only_name = (only_r.get("title" if is_movie else "name") or "").strip()
+                    if norm_title(only_name) == norm_title(q):
+                        break
+
+        _run_queries(search_queries)
+        if not pool and search_year is not None:
+            _run_queries([(q, None) for q, _ in search_queries])
 
         if not pool:
             return False, []
@@ -624,9 +641,12 @@ class TmdbResolver:
 
             if parsed.year and cand_yr:
                 if (season == 1 or is_movie) and not is_long_donghua:
-                    if abs(cand_yr - parsed.year) <= 1:
+                    yr_diff = abs(cand_yr - parsed.year)
+                    if yr_diff <= 1:
                         pts += 30
-                    elif abs(cand_yr - parsed.year) >= 3:
+                    elif yr_diff == 2:
+                        pts += 15
+                    elif yr_diff >= 3:
                         pts -= 15
                 else:
                     if cand_yr <= parsed.year:
@@ -657,11 +677,19 @@ class TmdbResolver:
             scored.append((pts, title_pts, cand_summary, r))
 
         scored.sort(key=lambda x: (x[0], float(x[3].get("popularity") or 0.0)), reverse=True)
-        top_score, top_title_pts, _, _ = scored[0]
+        top_score, top_title_pts, top_summary, _ = scored[0]
         second_score = scored[1][0] if len(scored) > 1 else -999
-        confident = top_title_pts >= 55 and (
-            top_score >= 85
-            or (top_score >= 60 and (len(scored) == 1 or top_score - second_score >= 25))
+        top_cand_yr = top_summary.get("year")
+        movie_year_mismatch = bool(
+            is_movie and parsed.year and top_cand_yr and abs(int(top_cand_yr) - int(parsed.year)) > 2
+        )
+        confident = (
+            not movie_year_mismatch
+            and top_title_pts >= 55
+            and (
+                top_score >= 85
+                or (top_score >= 60 and (len(scored) == 1 or top_score - second_score >= 25))
+            )
         )
         return confident, scored
 

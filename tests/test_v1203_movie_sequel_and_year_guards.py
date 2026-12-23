@@ -124,9 +124,100 @@ def test_renamer_resolve_media_entry_enforces_year_on_downloads_and_rss(
         is None
     )
 
-    # 1988 movie matches 562 cleanly
+    # 1988 movie matches 562 cleanly, and ±2 year drift (1990) is tolerated
     hit = c.renamer_service._resolve_media_entry(
         "Die Hard 1988 BluRay Remux-CHD", all_downloads, all_rss
     )
     assert hit is not None
     assert hit[0] == 562
+
+    hit_drift = c.renamer_service._resolve_media_entry(
+        "Die Hard 1990 BluRay Remux-CHD", all_downloads, all_rss
+    )
+    assert hit_drift is not None
+    assert hit_drift[0] == 562
+
+
+def test_movie_year_mapping_and_api_search_tolerate_2_year_drift(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AUTH_PASSWORD", "")
+    app = create_app(start_scheduler=False)
+    c = app.state.container
+
+    # 1. Local title:year mapping tolerates ±1 and ±2 year drift, rejects >=3
+    c.catalog_repo.upsert(
+        {
+            "tmdb_id": 99001,
+            "tmdb_kind": "movie",
+            "category": "movie",
+            "title": "星际迷航示例",
+            "original_title": "Festival Drift",
+            "aliases": ["星际迷航示例", "Festival Drift"],
+            "year": 2024,
+        }
+    )
+    c.mappings_repo.upsert(
+        norm_key="festivaldrift:2024",
+        tmdb_id=99001,
+        tmdb_kind="movie",
+        category="movie",
+        tmdb_name="星际迷航示例",
+        title_cn="星际迷航示例",
+        title_en="Festival Drift",
+        source="auto",
+    )
+    c.tmdb_resolver.refresh_indexes()
+
+    for yr in (2022, 2023, 2024, 2025, 2026):
+        p = parse_torrent_title(f"[Movies]Festival Drift {yr} 2160p BluRay Remux-CHD[星际迷航示例]")
+        res = c.tmdb_resolver.resolve_parsed(p, allow_api=False)
+        assert res["confident"] is True, f"year={yr} should match 2024 within ±2"
+        assert res["tmdb_id"] == 99001
+
+    p_far = parse_torrent_title("[Movies]Festival Drift 2027 2160p BluRay Remux-CHD[星际迷航示例]")
+    res_far = c.tmdb_resolver.resolve_parsed(p_far, allow_api=False)
+    assert res_far["confident"] is False
+    assert res_far["tmdb_id"] is None
+
+    # 2. Live TMDB API fallback retries without year filter when exact year returns empty
+    class _FakeTmdb:
+        def search_movie(self, query: str, year: int | None = None) -> list[dict[str, Any]]:
+            if year is not None and year != 2024:
+                return []
+            return [
+                {
+                    "id": 99002,
+                    "title": "电影节首映片",
+                    "original_title": "Cannes Premiere",
+                    "release_date": "2024-05-18",
+                    "genre_ids": [18],
+                    "popularity": 25.0,
+                }
+            ]
+
+        def get_movie_details(self, tmdb_id: int) -> dict[str, Any]:
+            return {
+                "id": tmdb_id,
+                "title": "电影节首映片",
+                "original_title": "Cannes Premiere",
+                "release_date": "2024-05-18",
+                "genres": [{"id": 18, "name": "Drama"}],
+                "status": "Released",
+            }
+
+    monkeypatch.setattr(c.tmdb_resolver, "get_tmdb_client", lambda: _FakeTmdb())
+
+    # Labeled 2026 (2 years after 2024 festival premiere) -> auto-resolves!
+    p_api_drift = parse_torrent_title("[Movies]Cannes Premiere 2026 2160p WEB-DL-CHD[电影节首映片]")
+    res_api = c.tmdb_resolver.resolve_parsed(p_api_drift, allow_api=True)
+    assert res_api["confident"] is True
+    assert res_api["tmdb_id"] == 99002
+
+    # Labeled 2028 (4 years after 2024) -> must NOT auto-bind!
+    p_api_far = parse_torrent_title("[Movies]Cannes Premiere 2028 2160p WEB-DL-CHD[电影节首映片]")
+    res_api_far = c.tmdb_resolver.resolve_parsed(p_api_far, allow_api=True)
+    assert res_api_far["confident"] is False
+    assert res_api_far["tmdb_id"] is None
+

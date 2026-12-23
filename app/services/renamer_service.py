@@ -249,7 +249,7 @@ class RenamerService:
     def _years_compatible(a: ParsedTorrent, b: ParsedTorrent) -> bool:
         if not a.year or not b.year:
             return True
-        if abs(int(a.year) - int(b.year)) <= 1:
+        if abs(int(a.year) - int(b.year)) <= 2:
             return True
         if a.media_type != "movie" and b.media_type != "movie":
             if int(a.season or 1) >= 2 or int(b.season or 1) >= 2:
