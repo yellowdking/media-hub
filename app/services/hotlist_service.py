@@ -52,6 +52,8 @@ MAX_STATE_ITEMS = 40
 
 _CJK_INLINE_DIGIT_RE = re.compile(r"([\u4e00-\u9fff])([2-5])([\u4e00-\u9fff])")
 _DIGIT_TO_ROMAN: dict[str, str] = {"2": "II", "3": "III", "4": "IV", "5": "V"}
+_COLON_PREFIX_RE = re.compile(r"^(.+?)\s*[:：]\s*.+$")
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 DEFAULT_HOTLIST_CONFIG: dict[str, Any] = {
     "enabled": True,
@@ -323,6 +325,19 @@ def _roman_query_variant(query: str) -> str:
     return _CJK_INLINE_DIGIT_RE.sub(lambda mm: f"{mm.group(1)}{_DIGIT_TO_ROMAN.get(mm.group(2), mm.group(2))}{mm.group(3)}", query, count=1)
 
 
+def _extract_colon_prefix(title: str) -> str:
+    """Extract base series prefix before a subtitle colon when sufficiently specific."""
+    m = _COLON_PREFIX_RE.match((title or "").strip())
+    if not m:
+        return ""
+    prefix = m.group(1).strip()
+    n_prefix = norm_title(prefix)
+    if not n_prefix:
+        return ""
+    min_len = 2 if _HAS_CJK_RE.search(prefix) else 4
+    return prefix if len(n_prefix) >= min_len else ""
+
+
 class HotlistService:
     """Sync multi-platform hotlists (Douban + Tencent/iQIYI/Youku) into spec-based auto-subscriptions."""
 
@@ -425,7 +440,7 @@ class HotlistService:
         cur_yr = int(current_year or datetime.now(timezone.utc).year)
         pool: dict[int, dict[str, Any]] = {}
         search_year = douban_year if (season <= 1 and not is_nianfan) else None
-        for q in clean_queries[:4]:
+        for q in clean_queries[:6]:
             try:
                 rows = tmdb.search_tv(q, year=search_year)
             except Exception as exc:
@@ -517,16 +532,115 @@ class HotlistService:
 
             scored.append((pts, title_pts, hard_conflict, r))
 
-        scored.sort(key=lambda x: (not x[2], x[0], float(x[3].get("popularity") or 0.0)), reverse=True)
-        top_pts, top_title_pts, top_conflict, top_raw = scored[0]
-        second_pts = scored[1][0] if len(scored) > 1 else -999
-        confident = (
-            not top_conflict
-            and top_title_pts >= 60
-            and top_pts >= 80
-            and (len(scored) == 1 or (top_pts - second_pts) >= 20)
-        )
-        return confident, (top_raw if confident else None)
+        def _sort_and_check() -> tuple[bool, dict[str, Any] | None]:
+            scored.sort(key=lambda x: (not x[2], x[0], float(x[3].get("popularity") or 0.0)), reverse=True)
+            top_pts, top_title_pts, top_conflict, top_raw = scored[0]
+            second_pts = scored[1][0] if len(scored) > 1 else -999
+            ok = (
+                not top_conflict
+                and top_title_pts >= 60
+                and top_pts >= 80
+                and (len(scored) == 1 or (top_pts - second_pts) >= 20)
+            )
+            return ok, (top_raw if ok else None)
+
+        confident, best_raw = _sort_and_check()
+        if confident:
+            return True, best_raw
+
+        details_cache: dict[int, dict[str, Any] | None] = {}
+
+        def _get_details(rid: int) -> dict[str, Any] | None:
+            if rid not in details_cache:
+                try:
+                    det = tmdb.get_tv_details(rid)
+                    details_cache[rid] = det if isinstance(det, dict) else None
+                except Exception:
+                    details_cache[rid] = None
+            return details_cache[rid]
+
+        # On-demand alternative_titles verification when TMDB localized name differs from Douban alias
+        alt_updated = False
+        alt_checked = 0
+        for idx, (pts, title_pts, hard_conflict, raw_cand) in enumerate(scored):
+            if alt_checked >= 2:
+                break
+            if hard_conflict or title_pts >= 60 or (pts - title_pts) < 25:
+                continue
+            rid = int(raw_cand.get("id") or 0)
+            if rid <= 0:
+                continue
+            alt_checked += 1
+            det = _get_details(rid)
+            if not det:
+                continue
+            alt_block = det.get("alternative_titles") or {}
+            alt_rows = alt_block.get("results") if isinstance(alt_block, dict) else []
+            cand_names = [det.get("name") or "", det.get("original_name") or ""]
+            cand_names.extend(
+                str(a.get("title") or "")
+                for a in (alt_rows or [])
+                if isinstance(a, dict) and a.get("title")
+            )
+            if any(norm_title(cn) in norm_queries for cn in cand_names if cn):
+                scored[idx] = (pts + (65 - title_pts), 65, hard_conflict, raw_cand)
+                alt_updated = True
+
+        if alt_updated:
+            confident, best_raw = _sort_and_check()
+            if confident:
+                return True, best_raw
+
+        # Sequel tie-breaker: disambiguate canonical multi-season series vs duplicate stub entry
+        if (
+            season >= 2
+            and len(scored) >= 2
+            and not scored[0][2]
+            and not scored[1][2]
+            and scored[0][1] >= 60
+            and scored[1][1] >= 60
+            and scored[0][0] >= 80
+            and (scored[0][0] - scored[1][0]) < 20
+        ):
+            tie_updated = False
+            for idx in (0, 1):
+                pts, title_pts, hard_conflict, raw_cand = scored[idx]
+                rid = int(raw_cand.get("id") or 0)
+                det = _get_details(rid) if rid > 0 else None
+                if not det:
+                    continue
+                delta = 0
+                seasons_list = det.get("seasons") if isinstance(det.get("seasons"), list) else []
+                target_season = next(
+                    (
+                        s
+                        for s in seasons_list
+                        if isinstance(s, dict) and int(s.get("season_number") or 0) == season
+                    ),
+                    None,
+                )
+                if target_season is not None and int(target_season.get("episode_count") or 0) >= 1:
+                    s_air = str(target_season.get("air_date") or "")[:4]
+                    if s_air.isdigit() and (douban_year is None or abs(int(s_air) - douban_year) <= 1):
+                        delta += 25
+                    else:
+                        delta += 15
+                else:
+                    num_seasons = int(det.get("number_of_seasons") or 0)
+                    num_eps = int(det.get("number_of_episodes") or 0)
+                    votes = int(det.get("vote_count") or 0)
+                    if 0 < num_seasons < season and votes == 0 and num_eps <= 1:
+                        delta -= 20
+                if delta:
+                    scored[idx] = (pts + delta, title_pts, hard_conflict, raw_cand)
+                    tie_updated = True
+
+            if tie_updated:
+                confident, best_raw = _sort_and_check()
+                if confident:
+                    return True, best_raw
+
+        return False, None
 
     def _resolve_item_to_tmdb(
         self,
@@ -635,6 +749,7 @@ class HotlistService:
                 det_year = det.get("year") or douban_year
 
                 orig_raw = det.get("original_title") or ""
+                colon_prefixes: list[str] = []
                 if orig_raw:
                     osp = split_season_from_title(orig_raw)
                     ob = osp["base_title"] or orig_raw
@@ -643,6 +758,9 @@ class HotlistService:
                     if ob:
                         s2_queries.append(ob)
                         extra_aliases.append(ob)
+                        cp = _extract_colon_prefix(ob)
+                        if cp and cp not in colon_prefixes:
+                            colon_prefixes.append(cp)
 
                 for alias in det.get("aka") or []:
                     ca = clean_douban_alias(alias)
@@ -652,16 +770,34 @@ class HotlistService:
                     ab = asp["base_title"] or ca
                     if asp["season"] and int(asp["season"]) > s2_season:
                         s2_season = int(asp["season"])
-                    elif asp["alt_base"] and asp["alt_season"] and int(asp["alt_season"]) > s2_season:
+                    elif asp["alt_base"] and asp["alt_season"]:
                         ab = asp["alt_base"]
-                        s2_season = int(asp["alt_season"])
+                        if int(asp["alt_season"]) > s2_season:
+                            s2_season = int(asp["alt_season"])
                     if ab and ab not in s2_queries:
                         s2_queries.append(ab)
                     if ab and ab not in extra_aliases:
                         extra_aliases.append(ab)
+                    cp = _extract_colon_prefix(ab)
+                    if cp and cp not in colon_prefixes:
+                        colon_prefixes.append(cp)
 
                 if base_title not in s2_queries:
                     s2_queries.append(base_title)
+                cp_base = _extract_colon_prefix(base_title)
+                if cp_base and cp_base not in colon_prefixes:
+                    colon_prefixes.append(cp_base)
+
+                # For confirmed sequel seasons with subtitle colons (e.g. "Strike: The Running Grave" / S7),
+                # prioritize base series prefixes within the search window so TMDB can locate the parent series.
+                if s2_season >= 2 and colon_prefixes:
+                    insert_at = 1 if s2_queries else 0
+                    for cp in colon_prefixes:
+                        if cp not in s2_queries:
+                            s2_queries.insert(insert_at, cp)
+                            insert_at += 1
+                        if cp not in extra_aliases:
+                            extra_aliases.append(cp)
 
                 confident, matched_raw = self._score_tmdb_candidates(
                     tmdb,
