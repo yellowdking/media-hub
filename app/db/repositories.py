@@ -1188,6 +1188,16 @@ class PendingIdentRepo:
             ).fetchone()
         return row is not None
 
+    def is_hash_dismissed(self, torrent_hash: str) -> bool:
+        if not torrent_hash:
+            return False
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM pending_identifications WHERE LOWER(torrent_hash) = LOWER(?) AND status = 'dismissed' LIMIT 1",
+                (torrent_hash,),
+            ).fetchone()
+        return row is not None
+
 
 class DownloadsRepo:
     """Persist download pushes, upgrades, and cleanup tracking."""

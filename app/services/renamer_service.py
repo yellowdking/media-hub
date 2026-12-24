@@ -780,8 +780,7 @@ class RenamerService:
                 if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
                     continue
                 t_state = str(getattr(t, "state", "") or "")
-                t_prog = float(getattr(t, "progress", 0.0) or 0.0)
-                if t_state not in _QB_SKIP_RENAME_STATES and (t_prog < 1.0 or not in_chase):
+                if t_state not in _QB_SKIP_RENAME_STATES:
                     _, t_ops, _ = self._plan_qb_torrent_ops(
                         client_cfg,
                         t,
@@ -819,8 +818,7 @@ class RenamerService:
                 if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
                     continue
                 t_state = str(getattr(t, "state", "") or "")
-                t_prog = float(getattr(t, "progress", 0.0) or 0.0)
-                if t_state not in _QB_SKIP_RENAME_STATES and (t_prog < 1.0 or not in_chase):
+                if t_state not in _QB_SKIP_RENAME_STATES:
                     res = self.rename_torrent_pre_download(
                         client_cfg,
                         t,
@@ -835,7 +833,75 @@ class RenamerService:
                     if not dry_run and int(res["failed"]) == 0 and (res.get("tmdb_id") is not None or not tmdb_enabled):
                         self._verified_clean_hashes.add(t_hash.lower())
                         self._unidentified_retry_after.pop(t_hash.lower(), None)
+                    elif not dry_run and res.get("tmdb_id") is None and tmdb_enabled and in_chase:
+                        self._record_unidentified_torrent(client_cfg, t)
         return {"matched": matched, "executed": executed, "failed": failed, "ops": ops}
+
+    def _record_unidentified_torrent(self, client_cfg: dict[str, Any], torrent: Any) -> bool:
+        """Surface unidentified in-scope torrents in pending_identifications for manual confirmation."""
+        if self.pending_ident_repo is None or self.tmdb_resolver is None:
+            return False
+        t_hash = str(getattr(torrent, "hash", "") or "").strip()
+        t_name = str(getattr(torrent, "name", "") or "").strip()
+        client_name = str(client_cfg.get("name") or "")
+        if not t_hash or not t_name or has_tmdb_tag(t_name):
+            return False
+        if self.pending_ident_repo.is_hash_held(t_hash):
+            return False
+        if hasattr(self.pending_ident_repo, "is_hash_dismissed") and self.pending_ident_repo.is_hash_dismissed(t_hash):
+            return False
+        if self.downloads_repo is not None:
+            dl_rec = self.downloads_repo.find_by_hash(t_hash)
+            if dl_rec and dl_rec.get("tmdb_id"):
+                return False
+        try:
+            inner_files = self.qb_pool.list_torrent_files(client_cfg, t_hash)
+            if any(has_tmdb_tag(str(getattr(f, "name", "") or "")) for f in inner_files):
+                return False
+        except Exception:
+            pass
+
+        parsed = parse_torrent_title(t_name)
+        if parsed.media_type == "short_drama":
+            return False
+        if not parsed.all_title_candidates and not parsed.main_title:
+            return False
+
+        is_likely_movie = (
+            parsed.media_type == "movie"
+            or (
+                parsed.media_type == "unknown"
+                and parsed.season is None
+                and not parsed.episodes
+                and not parsed.is_complete_pack
+            )
+        )
+        res = self.tmdb_resolver.resolve_parsed(
+            replace(parsed, media_type="movie") if is_likely_movie else parsed,
+            allow_api=True,
+        )
+        if res.get("confident") and res.get("tmdb_id"):
+            return False
+
+        guess = parsed.title_cn or parsed.title_en or parsed.main_title or t_name
+        nk = norm_title(guess) or t_hash.lower()
+        if parsed.year and nk != t_hash.lower():
+            nk = f"{nk}:{parsed.year}"
+        self.pending_ident_repo.upsert_pending(
+            {
+                "norm_key": nk,
+                "torrent_hash": t_hash,
+                "qb_client": client_name,
+                "raw_title": t_name,
+                "title_guess": guess,
+                "title_en": parsed.title_en or "",
+                "year": parsed.year,
+                "category": "movie" if is_likely_movie else (res.get("category") or "tv"),
+                "candidates": res.get("candidates") or [],
+                "reason": res.get("reason") or "TMDB 未高置信匹配",
+            }
+        )
+        return True
 
     def watch_new_torrents(self) -> dict[str, Any]:
         """Lightweight 3s incremental watcher to rename newly added or active in-scope torrents immediately."""
@@ -850,6 +916,7 @@ class RenamerService:
             all_downloads: list[dict[str, Any]] | None = None
             all_rss: list[dict[str, Any]] | None = None
             seen_hashes: set[str] = set()
+            checked_clients: set[str] = set()
             all_clients_ok = True
             matched = 0
             executed = 0
@@ -864,6 +931,7 @@ class RenamerService:
                 except Exception:
                     all_clients_ok = False
                     continue
+                checked_clients.add(cname)
                 for t in torrents:
                     t_hash = str(getattr(t, "hash", "") or "").strip()
                     if not t_hash:
@@ -901,12 +969,20 @@ class RenamerService:
                         self._unidentified_retry_after.pop(h_low, None)
                     elif res.get("tmdb_id") is None and tmdb_enabled:
                         self._unidentified_retry_after[h_low] = now_mono + 300.0
+                        if not dry_run and is_torrent_in_chase_scope(chase_targets, cname, t):
+                            self._record_unidentified_torrent(client_cfg, t)
 
             if all_clients_ok:
                 self._verified_clean_hashes.intersection_update(seen_hashes)
                 for stale_h in list(self._unidentified_retry_after):
                     if stale_h not in seen_hashes:
                         self._unidentified_retry_after.pop(stale_h, None)
+                if not dry_run and self.pending_ident_repo is not None:
+                    for prow in self.pending_ident_repo.list(status="pending"):
+                        ph = str(prow.get("torrent_hash") or "").strip().lower()
+                        pc = str(prow.get("qb_client") or "")
+                        if ph and pc in checked_clients and ph not in seen_hashes:
+                            self.pending_ident_repo.dismiss_by_hash(ph)
             return {"dry_run": dry_run, "matched": matched, "executed": executed, "failed": failed}
         finally:
             self._run_lock.release()
@@ -953,6 +1029,8 @@ class RenamerService:
                         self._verified_clean_hashes.add(target_h)
                     elif res.get("tmdb_id") is None and tmdb_enabled:
                         self._unidentified_retry_after[target_h] = time.monotonic() + 300.0
+                        if not dry_run and is_torrent_in_chase_scope(chase_targets, cname, t):
+                            self._record_unidentified_torrent(client_cfg, t)
                     return res
         return {"matched": 0, "executed": 0, "failed": 0}
 

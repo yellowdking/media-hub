@@ -17,6 +17,57 @@ from app.domain.parser import is_valid_title_alias
 
 logger = logging.getLogger(__name__)
 
+_MOVIE_FILLER_RE = re.compile(r"\b(?:the|a|an|movie|film)\b", re.IGNORECASE)
+_LATIN_STOP_WORDS = frozenset(
+    {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "by", "with", "from", "movie", "film"}
+)
+_LATIN_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _norm_movie_no_filler(text: str) -> str:
+    """Normalize a movie title after stripping English articles and 'movie'/'film' fillers."""
+    if not text:
+        return ""
+    stripped = _MOVIE_FILLER_RE.sub(" ", text)
+    return norm_title(stripped)
+
+
+def _latin_content_tokens(text: str) -> list[str]:
+    """Extract lowercase alphanumeric content tokens excluding common English stop words."""
+    clean = (text or "").lower().replace("'", "").replace("\u2019", "")
+    return [w for w in _LATIN_WORD_RE.findall(clean) if w and w not in _LATIN_STOP_WORDS]
+
+
+def _latin_movie_token_similarity(q_text: str, cand_text: str) -> tuple[int, float, float]:
+    """Compute content-token overlap between two Latin movie titles, merging adjacent split compounds."""
+    q_list = _latin_content_tokens(q_text)
+    c_list = _latin_content_tokens(cand_text)
+    if not q_list or not c_list:
+        return 0, 0.0, 0.0
+
+    def _align_compounds(src: list[str], ref_set: set[str]) -> set[str]:
+        out: set[str] = set()
+        i = 0
+        while i < len(src):
+            if i + 1 < len(src) and (src[i] + src[i + 1]) in ref_set:
+                out.add(src[i] + src[i + 1])
+                i += 2
+            else:
+                out.add(src[i])
+                i += 1
+        return out
+
+    c_raw = set(c_list)
+    q_raw = set(q_list)
+    q_set = _align_compounds(q_list, c_raw)
+    c_set = _align_compounds(c_list, q_raw)
+    inter = len(q_set & c_set)
+    union = len(q_set | c_set)
+    min_len = min(len(q_set), len(c_set))
+    if min_len == 0 or union == 0:
+        return 0, 0.0, 0.0
+    return inter, inter / min_len, inter / union
+
 
 def classify_tmdb_category(
     tmdb_kind: str,
@@ -558,6 +609,7 @@ class TmdbResolver:
         is_movie = target_kind == "movie"
         pool: dict[int, dict[str, Any]] = {}
         en_hit_ids: set[int] = set()
+        en_query_by_id: dict[int, tuple[str, int | None]] = {}
         search_queries: list[tuple[str, int | None]] = []
         is_long_donghua = (not is_movie) and season == 1 and max(parsed.episodes or [0]) >= 25
         search_year = parsed.year if (is_movie or (season == 1 and not is_long_donghua)) else None
@@ -566,18 +618,28 @@ class TmdbResolver:
         if en_title and en_title not in cn_list:
             search_queries.append((en_title, search_year))
 
-        def _run_queries(q_list: list[tuple[str, int | None]]) -> None:
+        def _run_queries(
+            q_list: list[tuple[str, int | None]],
+            *,
+            strict_year_only: bool = False,
+            force_en_hit: bool = False,
+        ) -> None:
             for q, yr in q_list:
                 try:
                     raw_res = tmdb.search_movie(q, year=yr) if is_movie else tmdb.search_tv(q, year=yr)
                 except Exception as exc:
                     logger.warning("TMDB 搜索失败 (%s/%s): %s", target_kind, q, exc)
                     continue
-                is_en_q = q == en_title and q not in cn_list
+                is_en_q = force_en_hit or (q == en_title and q not in cn_list)
                 for r in raw_res[:6]:
+                    if strict_year_only and yr is not None:
+                        air = (r.get("release_date" if is_movie else "first_air_date") or "")[:4]
+                        if not air.isdigit() or abs(int(air) - int(yr)) > 1:
+                            continue
                     rid = int(r["id"])
                     if is_en_q:
                         en_hit_ids.add(rid)
+                        en_query_by_id.setdefault(rid, (q, yr))
                     if rid not in pool:
                         pool[rid] = r
                 if len(pool) == 1 and q in cn_list:
@@ -587,6 +649,21 @@ class TmdbResolver:
                         break
 
         _run_queries(search_queries)
+
+        # For long English movie titles whose full subtitle translation misses TMDB's exact AND search
+        # (e.g. "Crayon Shin chan ... The Buri Buri Kingdom"), retry tail subtitle words strictly with year.
+        if is_movie and search_year is not None and en_title and self._is_pure_latin_title(en_title):
+            has_year_match = any(
+                (r.get("release_date") or "")[:4].isdigit()
+                and abs(int((r.get("release_date") or "")[:4]) - int(search_year)) <= 1
+                for r in pool.values()
+            )
+            if not has_year_match:
+                en_words = [w for w in re.findall(r"[A-Za-z0-9']+", en_title) if len(w) >= 2]
+                if len(en_words) >= 6:
+                    tail_qs = list(dict.fromkeys([" ".join(en_words[-4:]), " ".join(en_words[-3:])]))
+                    _run_queries([(tq, search_year) for tq in tail_qs], strict_year_only=True, force_en_hit=True)
+
         if not pool and is_movie and search_year is not None:
             _run_queries([(q, None) for q, _ in search_queries])
 
@@ -597,31 +674,36 @@ class TmdbResolver:
         # zh-CN search only returns localized Chinese + native script titles. Fetch en-US localized titles once to verify.
         en_localized_by_id: dict[int, str] = {}
         if norm_en and en_hit_ids and self._is_pure_latin_title(en_title):
-            needs_en_verify = any(
-                rid in en_hit_ids
-                and not self._is_pure_latin_title(
-                    (pool[rid].get("original_title" if is_movie else "original_name") or "").strip()
-                )
-                and norm_title((pool[rid].get("title" if is_movie else "name") or "").strip()) != norm_en
-                for rid in en_hit_ids
-                if rid in pool
-            )
-            if needs_en_verify:
+            verify_queries: list[tuple[str, int | None]] = []
+            for rid in en_hit_ids:
+                if rid not in pool:
+                    continue
+                r_obj = pool[rid]
+                if (
+                    not self._is_pure_latin_title(
+                        (r_obj.get("original_title" if is_movie else "original_name") or "").strip()
+                    )
+                    and norm_title((r_obj.get("title" if is_movie else "name") or "").strip()) != norm_en
+                ):
+                    q_pair = en_query_by_id.get(rid) or (en_title, search_year)
+                    if q_pair not in verify_queries:
+                        verify_queries.append(q_pair)
+            for vq, vyr in verify_queries[:3]:
                 try:
                     en_res = (
-                        tmdb.search_movie(en_title, year=search_year, language="en-US")
+                        tmdb.search_movie(vq, year=vyr, language="en-US")
                         if is_movie
-                        else tmdb.search_tv(en_title, year=search_year, language="en-US")
+                        else tmdb.search_tv(vq, year=vyr, language="en-US")
                     )
                     for er in en_res[:8]:
                         er_id = int(er["id"])
                         er_name = (er.get("title" if is_movie else "name") or "").strip()
-                        if er_name:
+                        if er_name and er_id not in en_localized_by_id:
                             en_localized_by_id[er_id] = er_name
                 except TypeError:
-                    pass
+                    break
                 except Exception as exc:
-                    logger.debug("TMDB en-US 标题复核失败 (%s/%s): %s", target_kind, en_title, exc)
+                    logger.debug("TMDB en-US 标题复核失败 (%s/%s): %s", target_kind, vq, exc)
 
         scored: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
         for rid, r in pool.items():
@@ -649,7 +731,19 @@ class TmdbResolver:
                 title_pts += 30
 
             if norm_en:
-                if norm_en == n_orig or norm_en == n_name or (n_en_loc and norm_en == n_en_loc):
+                en_loc_raw = en_localized_by_id.get(rid, "")
+                nf_en = _norm_movie_no_filler(en_title) if is_movie else ""
+                nf_cands = (
+                    {_norm_movie_no_filler(x) for x in (orig, name, en_loc_raw) if x}
+                    if is_movie
+                    else set()
+                )
+                if (
+                    norm_en == n_orig
+                    or norm_en == n_name
+                    or (n_en_loc and norm_en == n_en_loc)
+                    or (is_movie and nf_en and len(nf_en) >= 6 and nf_en in nf_cands)
+                ):
                     title_pts += 60
                 elif len(norm_en) >= 4 and (
                     (
@@ -669,6 +763,20 @@ class TmdbResolver:
                     )
                 ):
                     title_pts += 25
+                elif (
+                    is_movie
+                    and parsed.year
+                    and cand_yr
+                    and abs(int(cand_yr) - int(parsed.year)) <= 1
+                    and self._is_pure_latin_title(en_title)
+                ):
+                    for cand_en in (en_loc_raw, orig, name):
+                        if not cand_en or not self._is_pure_latin_title(cand_en):
+                            continue
+                        inter, overlap, jaccard = _latin_movie_token_similarity(en_title, cand_en)
+                        if inter >= 4 and overlap >= 0.72 and jaccard >= 0.50:
+                            title_pts += 55
+                            break
 
             if rid in en_hit_ids and 0 < title_pts < 55:
                 title_pts += 30

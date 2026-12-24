@@ -403,35 +403,41 @@ class IdentificationService:
                 if dl_rec:
                     self.downloads_repo.update(int(dl_rec["id"]), {"tmdb_id": int(tmdb_id), "tmdb_kind": tmdb_kind})
                     _sync_download_record_offset(self.downloads_repo.get(int(dl_rec["id"])))
-                if resume_now and not qb_dry_run and r.get("qb_client"):
+                if r.get("qb_client"):
                     cfg = self.qb_repo.get_client(r["qb_client"])
                     if cfg:
-                        if self.renamer_service is not None:
+                        t_obj = None
+                        if self.renamer_service is not None and not ren_dry_run:
                             try:
                                 t_list = self.qb_pool.list_torrents(cfg)
-                                t_obj = next((t for t in t_list if t.hash == t_hash), None)
-                                if t_obj is None:
-                                    t_obj = SimpleNamespace(
+                                t_obj = next((t for t in t_list if str(t.hash).lower() == t_hash.lower()), None)
+                                ren_target = t_obj
+                                if ren_target is None and resume_now:
+                                    ren_target = SimpleNamespace(
                                         hash=t_hash,
                                         name=r.get("raw_title", ""),
                                         save_path="",
                                         state="stoppedDL",
                                         progress=0.0,
                                     )
-                                self.renamer_service.rename_torrent_pre_download(
-                                    cfg,
-                                    t_obj,
-                                    known_tmdb_id=int(tmdb_id),
-                                    manual_override=True,
-                                    dry_run=ren_dry_run,
-                                )
+                                if ren_target is not None:
+                                    self.renamer_service.rename_torrent_pre_download(
+                                        cfg,
+                                        ren_target,
+                                        known_tmdb_id=int(tmdb_id),
+                                        manual_override=True,
+                                        dry_run=ren_dry_run,
+                                    )
                             except Exception as exc:
-                                logger.warning("恢复前预重命名失败 (%s): %s", t_hash, exc)
-                        try:
-                            self.qb_pool.resume_torrent(cfg, t_hash)
-                            resumed += 1
-                        except Exception as exc:
-                            logger.warning("手动识别后恢复种子失败 (%s): %s", t_hash, exc)
+                                logger.warning("手动识别后预重命名失败 (%s): %s", t_hash, exc)
+                        if resume_now and not qb_dry_run:
+                            t_state = str(getattr(t_obj, "state", "") or "") if t_obj is not None else "stoppedDL"
+                            if t_obj is None or t_state in ("stoppedDL", "pausedDL"):
+                                try:
+                                    self.qb_pool.resume_torrent(cfg, t_hash)
+                                    resumed += 1
+                                except Exception as exc:
+                                    logger.warning("手动识别后恢复种子失败 (%s): %s", t_hash, exc)
 
         if self.qb_manager_service is not None:
             self.qb_manager_service.clear_checked_cache()
