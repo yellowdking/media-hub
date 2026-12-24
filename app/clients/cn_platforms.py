@@ -39,7 +39,7 @@ _YOUKU_TV_URL = "https://www.youku.com/ku/webtv"
 _YOUKU_ANIME_URL = "https://www.youku.com/ku/webcomic"
 
 _DROP_META_RE = re.compile(
-    r"广告|预告|敬请期待|预约|先导|片花|花絮|策划|看点|解说|速看|混剪|盘点|发布会|晚会|演唱会"
+    r"广告|预告|敬请期待|预约|先导|片花|花絮|策划|看点|解说|速看|混剪|盘点|发布会|晚会|演唱会|短剧|微短剧|短片"
 )
 _DROP_TITLE_RE = re.compile(
     r"(?:剧场版|电影版|大电影|网络电影|动态漫(?:画)?|漫动画|轻动画|有声漫画|广播剧|沙雕动画"

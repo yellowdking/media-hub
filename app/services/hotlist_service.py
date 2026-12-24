@@ -132,6 +132,9 @@ def evaluate_hotlist_item(
     if bool(item.get("is_variety")) and not allow_variety:
         return False, "variety_disabled"
 
+    if bool(item.get("is_short")):
+        return False, "short_drama_filtered"
+
     cur_yr = int(current_year or datetime.now(timezone.utc).year)
     item_yr = item.get("year")
     if item_yr is not None:
@@ -173,6 +176,9 @@ def evaluate_fused_candidate(
 
     if bool(cand.get("is_variety")) and not allow_variety:
         return False, "variety_disabled"
+
+    if bool(cand.get("is_short")):
+        return False, "short_drama_filtered"
 
     cur_yr = int(current_year or datetime.now(timezone.utc).year)
     item_yr = cand.get("year")
@@ -952,6 +958,7 @@ class HotlistService:
                         "is_animation": bool(is_animation),
                         "is_variety": False,
                         "is_doc": False,
+                        "is_short": False,
                         "is_nianfan": False,
                         "is_updating": False,
                         "countries_iso": [],
@@ -1011,10 +1018,14 @@ class HotlistService:
                         cand["is_variety"] = True
                     if it.get("is_doc"):
                         cand["is_doc"] = True
+                    if it.get("is_short"):
+                        cand["is_short"] = True
                     if ok_single:
                         cand["single_admitted"] = True
-                    if int(it["rank"]) <= max(int(cfg["top_n"]), 15) and not (
-                        bool(it.get("is_variety")) and not allow_variety
+                    if (
+                        int(it["rank"]) <= max(int(cfg["top_n"]), 15)
+                        and not (bool(it.get("is_variety")) and not allow_variety)
+                        and not bool(it.get("is_short"))
                     ):
                         cand["platforms_in_pool"].add("douban")
 

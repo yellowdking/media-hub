@@ -233,6 +233,7 @@ def parse_douban_collection_item(
     is_variety = (collection_id in VARIETY_COLLECTIONS) or (
         has_variety_tag and not is_animation and not is_doc and ("剧情" not in genre_seg)
     )
+    is_short = ("短剧" in genre_seg) or (("短片" in genre_seg) and not is_animation and not is_doc)
 
     return {
         "douban_id": did,
@@ -249,6 +250,7 @@ def parse_douban_collection_item(
         "is_animation": is_animation,
         "is_variety": is_variety,
         "is_doc": is_doc,
+        "is_short": is_short,
     }
 
 
