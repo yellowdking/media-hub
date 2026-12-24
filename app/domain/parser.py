@@ -645,11 +645,20 @@ def _extract_cn_aliases(subtitle: str, *, is_movie: bool = False) -> list[str]:
     return aliases
 
 
+_LEADING_CN_MULTI_RE = re.compile(
+    r"^((?:[\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]*[\u4e00-\u9fff][\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]*)"
+    r"(?:[\s.]+[\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]*[\u4e00-\u9fff][\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]*)*)"
+    r"(?:[\s.]+(?=[A-Za-z0-9])|$)"
+)
+
+
 def _extract_en_title(main_title: str) -> str:
     work = re.sub(r"[-.\s]*(?:\[tmdb=\d+\]|\{tmdb-\d+\}|\[tmdbid=\d+\])", "", main_title.strip(), flags=re.IGNORECASE)
     work = re.sub(r"\.(?:mkv|mp4|ts|avi|mov|m2ts|webm)$", "", work, flags=re.IGNORECASE)
     work = re.sub(r"^CCTV-\d+\s+", "", work, flags=re.IGNORECASE)
-    work = re.sub(r"^[\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]+[\s.]+(?=[A-Za-z0-9])", "", work)
+    lead_m = _LEADING_CN_MULTI_RE.match(work)
+    if lead_m and lead_m.end() < len(work):
+        work = work[lead_m.end() :]
     cut = re.search(
         r"(?:[\s.]+(?:Part[\s.]*(?:\d+|[IVX]+)|Season[\s.]*\d+|\d+(?:st|nd|rd|th)[\s.]+Season|S\d{1,2}(?:E\d{1,4})?|(?:19|20)\d{2}|4320p|2160p|1080[pi]|720p|8K|4K)(?![A-Za-z0-9]))",
         work,
@@ -663,11 +672,15 @@ def _extract_en_title(main_title: str) -> str:
 def _extract_leading_cn(main_title: str) -> str:
     clean = re.sub(r"\.(?:mkv|mp4|ts|avi|mov|m2ts|webm)$", "", main_title.strip(), flags=re.IGNORECASE)
     clean = _REGION_PREFIX_RE.sub("", clean).strip()
-    m = re.match(
-        r"^([\u4e00-\u9fff][\u4e00-\u9fff0-9·：:、，！？—…（）《》“”]{0,36})(?:[\s.]+(?=[A-Za-z0-9])|$)",
-        clean,
-    )
-    return m.group(1).strip(" .，。！？、：:") if m else ""
+    m = _LEADING_CN_MULTI_RE.match(clean)
+    if not m:
+        return ""
+    raw_cn = m.group(1).strip(" .，。！？、：:")
+    if len(raw_cn) > 48:
+        return ""
+    stripped = re.sub(r"[\s.]+第\s*[一二三四五六七八九十百\d]+\s*[季部期].*$", "", raw_cn).strip(" .，。！？、：:")
+    stripped = re.sub(r"[\s.]*年番\d*$", "", stripped).strip(" .，。！？、：:")
+    return stripped or raw_cn
 
 
 def _extract_platform(main_title: str, subtitle: str) -> str:

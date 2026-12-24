@@ -946,7 +946,18 @@ class RenamerService:
                     if now_mono < self._unidentified_retry_after.get(h_low, 0.0):
                         continue
                     if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
-                        continue
+                        # Fast local auto-heal when fixed parser or learned mapping can now identify the torrent
+                        healed = False
+                        if not dry_run and self.tmdb_resolver is not None:
+                            t_nm = str(getattr(t, "name", "") or "").strip()
+                            if t_nm:
+                                lp = parse_torrent_title(self._strip_tmdb_tag(t_nm))
+                                lr = self.tmdb_resolver.resolve_parsed(lp, allow_api=False)
+                                if lr.get("confident") and lr.get("tmdb_id"):
+                                    self.pending_ident_repo.dismiss_by_hash(t_hash)
+                                    healed = True
+                        if not healed:
+                            continue
                     t_state = str(getattr(t, "state", "") or "")
                     if t_state in _QB_SKIP_RENAME_STATES:
                         continue
