@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from app.container import build_container
 from app.db.connection import Database
 from app.db.repositories import EmbyRepo, SettingsRepo
 from app.domain.parser import parse_torrent_title
@@ -146,4 +150,108 @@ def test_settings_repo_cache_isolation_and_updates(tmp_path: Path) -> None:
 
     sr.patch("custom_cfg", {"flag": False})
     assert sr.get("custom_cfg") == {"nested": ["a"], "flag": False}
+
+
+def test_get_media_detail_uses_single_show_query_not_full_rss_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "hub.db")
+    c = build_container(db, data_dir=tmp_path)
+    feed = c.feeds_repo.create(name="PT1", url="https://pt.local/rss", enabled=True, for_chase=True)
+    c.catalog_repo.upsert(
+        {"tmdb_id": 55501, "tmdb_kind": "tv", "category": "tv", "title": "测试剧", "year": 2026}
+    )
+    c.rss_items_repo.upsert_items(
+        int(feed["id"]),
+        "PT1",
+        [
+            {
+                "guid_key": "gk-55501-1",
+                "raw_title": "测试剧.Test.Show.S01E01.2160p.WEB-DL.H265.HDR-Group",
+                "rss_category": "TV",
+                "pub_date": "",
+                "download_url": "https://pt.local/dl/1",
+                "enclosure_bytes": 4 * (1024**3),
+                "tmdb_id": 55501,
+                "tmdb_kind": "tv",
+            }
+        ],
+    )
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("get_media_detail must not scan full _collect_media_groups")
+
+    monkeypatch.setattr(c.wall_service, "_collect_media_groups", _boom)
+    detail = c.wall_service.get_media_detail(55501, "tv")
+    assert detail["tmdb_id"] == 55501
+    assert detail["title"] == "测试剧"
+    assert len(detail["episodes"]) == 1
+    assert detail["episodes"][0]["code"] == "S01E01"
+
+
+def test_renamer_run_all_skips_verified_clean_hashes_and_reuses_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "hub.db")
+    c = build_container(db, data_dir=tmp_path)
+    c.settings_repo.patch("mode", {"renamer_dry_run": False})
+    c.qb_repo.upsert_client(name="qb1", host="http://127.0.0.1:8080", enabled=True)
+    c.settings_repo.set(
+        "download_targets",
+        {"next_id": 2, "items": [{"id": 1, "qb_client": "qb1", "category": "web", "save_path": str(tmp_path)}]},
+    )
+
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    for i in range(3):
+        c.renamer_repo.create_rule(
+            {
+                "name": f"rule_{i}",
+                "scan_dir": str(scan_dir),
+                "match_pattern": f"Show{i}",
+                "mode": "offset",
+                "source_season": 2,
+                "target_season": 1,
+                "episode_offset": 12,
+                "enabled": True,
+            }
+        )
+
+    fake_torrent = SimpleNamespace(
+        hash="a" * 40,
+        name="Already.Tagged.S01E01-[tmdb=12345]",
+        category="web",
+        save_path=str(tmp_path),
+        content_path=str(tmp_path / "Already.Tagged.S01E01-[tmdb=12345]"),
+        state="uploading",
+        progress=1.0,
+    )
+    list_files_calls = 0
+    guard_calls = 0
+    orig_guard = c.renamer_service._non_chase_guard
+
+    def _counting_guard(*args: object, **kwargs: object) -> object:
+        nonlocal guard_calls
+        guard_calls += 1
+        return orig_guard(*args, **kwargs)
+
+    def _counting_list_files(cfg: object, h: str) -> list[object]:
+        nonlocal list_files_calls
+        list_files_calls += 1
+        return [SimpleNamespace(name="Already.Tagged.S01E01-[tmdb=12345].mkv")]
+
+    monkeypatch.setattr(c.qb_pool, "list_torrents", lambda cfg: [fake_torrent])
+    monkeypatch.setattr(c.qb_pool, "list_torrent_files", _counting_list_files)
+    monkeypatch.setattr(c.renamer_service, "_non_chase_guard", _counting_guard)
+
+    # First run inspects the torrent once and calls _non_chase_guard once for all 3 rules
+    c.renamer_service.run_all()
+    assert list_files_calls == 1
+    assert guard_calls == 1
+
+    # Second run skips already-verified torrent completely (0 list_torrent_files calls!)
+    c.renamer_service.run_all()
+    assert list_files_calls == 1
+    assert guard_calls == 2
+
 

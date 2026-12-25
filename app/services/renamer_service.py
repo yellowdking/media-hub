@@ -795,9 +795,10 @@ class RenamerService:
         """Execute or simulate renames for chase targets and configured non-chase TMDB scan_dirs."""
         chase_targets = list_chase_targets(self.settings_repo)
         scan_keys = self._explicit_scan_dir_keys()
-        all_downloads = self.downloads_repo.list_with_tmdb() if self.downloads_repo else []
-        all_rss = self.rss_items_repo.list(limit=800) if self.rss_items_repo else []
+        all_downloads: list[dict[str, Any]] | None = None
+        all_rss: list[dict[str, Any]] | None = None
         tmdb_enabled = bool(self._tmdb_rename_cfg().get("enabled", True))
+        now_mono = time.monotonic()
         matched = 0
         executed = 0
         failed = 0
@@ -815,10 +816,20 @@ class RenamerService:
                 if not (in_chase or self.is_torrent_in_rename_scope(chase_targets, cname, t, scan_keys)):
                     continue
                 t_hash = str(getattr(t, "hash", "") or "")
+                h_low = t_hash.lower()
+                if not dry_run and h_low:
+                    if h_low in self._verified_clean_hashes:
+                        continue
+                    if now_mono < self._unidentified_retry_after.get(h_low, 0.0):
+                        continue
                 if self.pending_ident_repo and self.pending_ident_repo.is_hash_held(t_hash):
                     continue
                 t_state = str(getattr(t, "state", "") or "")
                 if t_state not in _QB_SKIP_RENAME_STATES:
+                    if all_downloads is None:
+                        all_downloads = self.downloads_repo.list_with_tmdb() if self.downloads_repo else []
+                    if all_rss is None:
+                        all_rss = self.rss_items_repo.list(limit=800) if self.rss_items_repo else []
                     res = self.rename_torrent_pre_download(
                         client_cfg,
                         t,
@@ -831,10 +842,14 @@ class RenamerService:
                     failed += int(res["failed"])
                     ops.extend(res["ops"])
                     if not dry_run and int(res["failed"]) == 0 and (res.get("tmdb_id") is not None or not tmdb_enabled):
-                        self._verified_clean_hashes.add(t_hash.lower())
-                        self._unidentified_retry_after.pop(t_hash.lower(), None)
-                    elif not dry_run and res.get("tmdb_id") is None and tmdb_enabled and in_chase:
-                        self._record_unidentified_torrent(client_cfg, t)
+                        if h_low:
+                            self._verified_clean_hashes.add(h_low)
+                            self._unidentified_retry_after.pop(h_low, None)
+                    elif not dry_run and res.get("tmdb_id") is None and tmdb_enabled:
+                        if h_low:
+                            self._unidentified_retry_after[h_low] = now_mono + 300.0
+                        if in_chase:
+                            self._record_unidentified_torrent(client_cfg, t)
         return {"matched": matched, "executed": executed, "failed": failed, "ops": ops}
 
     def _record_unidentified_torrent(self, client_cfg: dict[str, Any], torrent: Any) -> bool:
@@ -1103,7 +1118,13 @@ class RenamerService:
     def _is_under_non_chase_dir(norm_path: str, non_chase_dirs: set[str]) -> bool:
         return any(norm_path == nd or norm_path.startswith(nd + "/") for nd in non_chase_dirs)
 
-    def preview_tmdb_tag(self, target_dir: str | None = None, *, include_qb: bool = True) -> list[dict[str, Any]]:
+    def preview_tmdb_tag(
+        self,
+        target_dir: str | None = None,
+        *,
+        include_qb: bool = True,
+        non_chase_guard: tuple[set[str], set[str], set[str], set[str], set[str]] | None = None,
+    ) -> list[dict[str, Any]]:
         cfg = self._tmdb_rename_cfg()
         scan_dirs = [target_dir] if target_dir else list(cfg.get("scan_dirs") or [])
         rename_folder = bool(cfg.get("rename_folder", True))
@@ -1112,9 +1133,13 @@ class RenamerService:
         chase_targets = list_chase_targets(self.settings_repo) if self.settings_repo else []
         scan_keys = self._explicit_scan_dir_keys(cfg)
         non_chase_paths, non_chase_names, chase_paths, non_chase_dirs, qb_owned_entries = (
-            self._non_chase_guard(chase_targets, scan_keys)
-            if target_dir is None
-            else (set(), set(), set(), set(), set())
+            non_chase_guard
+            if non_chase_guard is not None
+            else (
+                self._non_chase_guard(chase_targets, scan_keys)
+                if target_dir is None
+                else (set(), set(), set(), set(), set())
+            )
         )
 
         all_downloads = self.downloads_repo.list_with_tmdb() if self.downloads_repo else []
@@ -1285,7 +1310,14 @@ class RenamerService:
                 failed += 1
         return executed, failed, out
 
-    def preview_rule(self, rule_id: int, target_dir: str | None = None) -> list[dict[str, Any]]:
+    def preview_rule(
+        self,
+        rule_id: int,
+        target_dir: str | None = None,
+        *,
+        non_chase_guard: tuple[set[str], set[str], set[str], set[str], set[str]] | None = None,
+        dir_walk_cache: dict[str, tuple[list[str], list[str]]] | None = None,
+    ) -> list[dict[str, Any]]:
         row = self.renamer_repo.get_rule(rule_id)
         if not row:
             raise ValueError("重命名规则不存在")
@@ -1293,27 +1325,37 @@ class RenamerService:
         scan_root = target_dir or cfg.scan_dir
         if not os.path.isdir(scan_root):
             return []
-        chase_targets = list_chase_targets(self.settings_repo) if self.settings_repo else []
-        non_chase_paths, _, _, non_chase_dirs, _ = self._non_chase_guard(chase_targets)
-        files: list[str] = []
-        dirs: list[str] = []
-        for root, dirnames, filenames in os.walk(scan_root):
-            norm_root = Path(root).as_posix().rstrip("/")
-            if "/incomplete" in norm_root or self._is_under_non_chase_dir(norm_root, non_chase_dirs):
-                dirnames[:] = []
-                continue
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not self._is_under_non_chase_dir(f"{norm_root}/{d}".rstrip("/"), non_chase_dirs)
-                and f"{norm_root}/{d}".rstrip("/") not in non_chase_paths
-            ]
-            dirs.extend(os.path.join(root, d) for d in dirnames)
-            files.extend(
-                os.path.join(root, fn)
-                for fn in filenames
-                if f"{norm_root}/{fn}".rstrip("/") not in non_chase_paths
-            )
+        if non_chase_guard is not None:
+            non_chase_paths, _, _, non_chase_dirs, _ = non_chase_guard
+        else:
+            chase_targets = list_chase_targets(self.settings_repo) if self.settings_repo else []
+            non_chase_paths, _, _, non_chase_dirs, _ = self._non_chase_guard(chase_targets)
+        walk_key = Path(scan_root).as_posix().rstrip("/")
+        cached_walk = dir_walk_cache.get(walk_key) if dir_walk_cache is not None else None
+        if cached_walk is not None:
+            files, dirs = cached_walk
+        else:
+            files = []
+            dirs = []
+            for root, dirnames, filenames in os.walk(scan_root):
+                norm_root = Path(root).as_posix().rstrip("/")
+                if "/incomplete" in norm_root or self._is_under_non_chase_dir(norm_root, non_chase_dirs):
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if not self._is_under_non_chase_dir(f"{norm_root}/{d}".rstrip("/"), non_chase_dirs)
+                    and f"{norm_root}/{d}".rstrip("/") not in non_chase_paths
+                ]
+                dirs.extend(os.path.join(root, d) for d in dirnames)
+                files.extend(
+                    os.path.join(root, fn)
+                    for fn in filenames
+                    if f"{norm_root}/{fn}".rstrip("/") not in non_chase_paths
+                )
+            if dir_walk_cache is not None:
+                dir_walk_cache[walk_key] = (files, dirs)
         applied_paths, applied_inodes = self.renamer_repo.get_applied_markers(rule_id)
         out: list[dict[str, Any]] = []
         if cfg.tmdb_id and cfg.match_pattern:
@@ -1378,8 +1420,24 @@ class RenamerService:
             failed += int(pre_res["failed"])
             previews.extend(pre_res["ops"])
 
+        cfg = self._tmdb_rename_cfg()
+        tmdb_enabled = bool(cfg.get("enabled", True))
+        shared_guard = (
+            self._non_chase_guard(
+                list_chase_targets(self.settings_repo) if self.settings_repo else [],
+                self._explicit_scan_dir_keys(cfg),
+            )
+            if (rules or (tmdb_enabled and target_dir is None))
+            else None
+        )
+        dir_walk_cache: dict[str, tuple[list[str], list[str]]] = {}
         for row in rules:
-            ops = self.preview_rule(int(row["id"]), target_dir=target_dir)
+            ops = self.preview_rule(
+                int(row["id"]),
+                target_dir=target_dir,
+                non_chase_guard=shared_guard,
+                dir_walk_cache=dir_walk_cache,
+            )
             total_ops += len(ops)
             ex, fl, items = self._execute_ops(
                 ops,
@@ -1388,13 +1446,18 @@ class RenamerService:
                 use_qb_api_first=bool(row.get("use_qb_api_first", True)),
                 dry_run=dry_run,
             )
+            if not dry_run and ex > 0:
+                dir_walk_cache.clear()
             executed += ex
             failed += fl
             previews.extend(items)
 
-        cfg = self._tmdb_rename_cfg()
-        if bool(cfg.get("enabled", True)):
-            ops = self.preview_tmdb_tag(target_dir=target_dir, include_qb=False)
+        if tmdb_enabled:
+            ops = self.preview_tmdb_tag(
+                target_dir=target_dir,
+                include_qb=False,
+                non_chase_guard=shared_guard if target_dir is None else None,
+            )
             total_ops += len(ops)
             ex, fl, items = self._execute_ops(
                 ops,

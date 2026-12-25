@@ -1422,14 +1422,31 @@ class DownloadsRepo:
             )
         return [self._hydrate(r) for r in rows]
 
-    def list_best_by_episode(self, *, include_dry_run: bool = False) -> dict[tuple[int, str, int, int], dict[str, Any]]:
+    def list_best_by_episode(
+        self,
+        *,
+        include_dry_run: bool = False,
+        tmdb_id: int | None = None,
+        tmdb_kind: str | None = None,
+    ) -> dict[tuple[int, str, int, int], dict[str, Any]]:
         statuses = ("pushed", "completed", "dry_run") if include_dry_run else ("pushed", "completed")
         ph = ",".join("?" for _ in statuses)
+        clauses = [f"status IN ({ph})"]
+        params: list[Any] = [*statuses]
+        if tmdb_id is not None:
+            clauses.append("tmdb_id = ?")
+            params.append(int(tmdb_id))
+            if tmdb_kind:
+                clauses.append("tmdb_kind = ?")
+                params.append(tmdb_kind)
+        else:
+            clauses.append("tmdb_id IS NOT NULL")
+        where = " AND ".join(clauses)
         with self.db.transaction() as conn:
             rows = _rows_to_dicts(
                 conn.execute(
-                    f"SELECT * FROM download_records WHERE tmdb_id IS NOT NULL AND status IN ({ph}) ORDER BY id DESC",
-                    statuses,
+                    f"SELECT * FROM download_records WHERE {where} ORDER BY id DESC",
+                    params,
                 ).fetchall()
             )
         best: dict[tuple[int, str, int, int], dict[str, Any]] = {}
@@ -2258,6 +2275,15 @@ class EmbyRepo:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self.db.transaction() as conn:
             return _rows_to_dicts(conn.execute(f"SELECT * FROM emby_library {where} ORDER BY title ASC", params).fetchall())
+
+    def get_series_by_tmdb(self, tmdb_id: int) -> dict[str, Any] | None:
+        with self.db.transaction() as conn:
+            return _row_to_dict(
+                conn.execute(
+                    "SELECT * FROM emby_library WHERE tmdb_id = ? LIMIT 1",
+                    (int(tmdb_id),),
+                ).fetchone()
+            )
 
     def get_all_episodes_map(
         self,

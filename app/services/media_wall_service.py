@@ -1047,21 +1047,96 @@ class MediaWallService:
             "cards": cards[:240],
         }
 
+    def _collect_single_media_group(
+        self,
+        tmdb_id: int,
+        tmdb_kind: str,
+        *,
+        cat_row: dict[str, Any] | None,
+        emby_row: dict[str, Any] | None,
+        sub: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Collect RSS items for a single (tmdb_id, tmdb_kind) without scanning the entire RSS table."""
+        tid_int = int(tmdb_id)
+        all_enabled = self.feeds_repo.list(enabled_only=True)
+        chase_ids = {int(f["id"]) for f in all_enabled if bool(f.get("for_chase", True))}
+        backfill_only_ids = {
+            int(f["id"])
+            for f in all_enabled
+            if not bool(f.get("for_chase", True)) and bool(f.get("for_backfill", False))
+        }
+        is_tracked_sub = bool(sub and sub.get("status") in ("active", "completed"))
+        allowed_ids = chase_ids | (backfill_only_ids if is_tracked_sub else set())
+        if not allowed_ids:
+            return None
+
+        raw_items = self.rss_items_repo.list_for_tmdb(tid_int, tmdb_kind)
+        if not raw_items:
+            return None
+
+        grp: dict[str, Any] | None = None
+        for row in raw_items:
+            if int(row.get("feed_id") or 0) not in allowed_ids:
+                continue
+            parsed = parse_torrent_title(
+                row["raw_title"],
+                site_name=row.get("feed_name", ""),
+                rss_category=row.get("rss_category", ""),
+                enclosure_bytes=int(row.get("enclosure_bytes", 0) or 0),
+            )
+            if parsed.media_type == "short_drama":
+                continue
+
+            if (emby_row or {}).get("category") == "donghua":
+                category = "donghua"
+            else:
+                category = (
+                    (cat_row or {}).get("category")
+                    or (emby_row or {}).get("category")
+                    or classify_tmdb_category(tmdb_kind, [], parsed.media_type)
+                )
+            sp = build_spec_profile(parsed, category)
+            if grp is None:
+                poster_path = (cat_row or {}).get("poster_path") or ""
+                emby_sid = (emby_row or {}).get("emby_series_id") or ""
+                grp = {
+                    "tmdb_id": tid_int,
+                    "tmdb_kind": tmdb_kind,
+                    "category": category,
+                    "title": (cat_row or {}).get("title")
+                    or (emby_row or {}).get("title")
+                    or parsed.title_cn
+                    or parsed.title_en
+                    or parsed.main_title,
+                    "original_title": (cat_row or {}).get("original_title")
+                    or (emby_row or {}).get("original_title")
+                    or parsed.title_en,
+                    "year": (cat_row or {}).get("year") or (emby_row or {}).get("year") or parsed.year,
+                    "poster_path": poster_path,
+                    "overview": (cat_row or {}).get("overview") or "",
+                    "status": (cat_row or {}).get("status") or (emby_row or {}).get("status") or "",
+                    "emby_series_id": emby_sid,
+                    "emby_ep_count": int((emby_row or {}).get("episode_count") or 0),
+                    "poster_url": self._poster_url(poster_path=poster_path, emby_series_id=emby_sid),
+                    "items": [],
+                }
+            grp["items"].append((row, parsed, sp))
+        return grp
+
     def get_media_detail(self, tmdb_id: int, tmdb_kind: str = "tv") -> dict[str, Any]:
         self.get_qb_inventory(force_refresh=False)
-        grouped, _ = self._collect_media_groups()
-        key = (int(tmdb_id), tmdb_kind)
-        grp = grouped.get(key)
-        cat_row = self.catalog_repo.get(int(tmdb_id), tmdb_kind)
+        tid_int = int(tmdb_id)
+        cat_row = self.catalog_repo.get(tid_int, tmdb_kind)
+        sub = self.subs_repo.get(tid_int, tmdb_kind)
+        emby_row = self.emby_repo.get_series_by_tmdb(tid_int)
+        grp = self._collect_single_media_group(tid_int, tmdb_kind, cat_row=cat_row, emby_row=emby_row, sub=sub)
         if tmdb_kind == "tv" and any(
             p_chk.episodes and (int(p_chk.season or 1) >= 2 or max(p_chk.episodes) > 12)
             for _, p_chk, _ in (grp or {}).get("items", [])
         ):
-            cat_row = self.tmdb_resolver.ensure_seasons_meta(int(tmdb_id), tmdb_kind) or cat_row
-        sub = self.subs_repo.get(int(tmdb_id), tmdb_kind)
-        emby_row = next((r for r in self.emby_repo.list_series() if r.get("tmdb_id") == int(tmdb_id)), None)
+            cat_row = self.tmdb_resolver.ensure_seasons_meta(tid_int, tmdb_kind) or cat_row
         _, ep_by_tmdb = self.emby_repo.get_all_episodes_map()
-        emby_eps = ep_by_tmdb.get(int(tmdb_id), {})
+        emby_eps = ep_by_tmdb.get(tid_int, {})
         offset_rules = self.renamer_repo.list_rules(enabled_only=True)
 
         if grp is None and cat_row is None and sub is None and emby_row is None:
@@ -1204,7 +1279,11 @@ class MediaWallService:
         s_igs = season_ig.get(tid_int, {})
         e_igs = ep_ig.get(tid_int, {})
 
-        dl_best = self.downloads_repo.list_best_by_episode(include_dry_run=False)
+        dl_best = self.downloads_repo.list_best_by_episode(
+            include_dry_run=False,
+            tmdb_id=tid_int,
+            tmdb_kind=tmdb_kind,
+        )
         known_pairs: set[tuple[int, int]] = set()
         if tmdb_kind != "movie":
             known_pairs |= self._parse_aired_set((cat_row or {}).get("aired_episodes") or [])
