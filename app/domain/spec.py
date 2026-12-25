@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
 
 from app.clients.emby import infer_explicit_sdr_from_path
@@ -517,25 +518,58 @@ _OFFSET_SOURCE_QUALIFIERS = frozenset(
     }
 )
 _WEB_GROUP_QUAL_RE = re.compile(r"^[a-z]{2,12}web$")
+_OFFSET_SPLIT_RE = re.compile(r"[\s._,|/()\[\]-]+")
+_NORM_WS_SEP_RE = re.compile(r"[\s._-]+")
+_NORM_CJK_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+
+
+@lru_cache(maxsize=4096)
+def _norm_cjk_cached(val: str) -> str:
+    collapsed = _NORM_WS_SEP_RE.sub(" ", val.strip().lower())
+    return _NORM_CJK_GAP_RE.sub("", collapsed)
+
+
+@lru_cache(maxsize=256)
+def _qualifier_regex(qual: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(qual)}(?![a-z0-9])")
+
+
+@lru_cache(maxsize=2048)
+def _extract_offset_qualifiers_cached(pattern: str) -> tuple[str, ...]:
+    low = pattern.lower()
+    if not low.strip():
+        return ()
+    found: list[str] = []
+    if "b-global" in low:
+        found.append("b-global")
+    for tok in _OFFSET_SPLIT_RE.split(low):
+        if tok and (tok in _OFFSET_SOURCE_QUALIFIERS or _WEB_GROUP_QUAL_RE.match(tok)) and tok not in found:
+            found.append(tok)
+    return tuple(found)
+
+
+@lru_cache(maxsize=2048)
+def _parse_offset_branches(raw_pat: str) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]:
+    out: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for raw_branch in raw_pat.split("|"):
+        branch = raw_branch.strip()
+        if not branch:
+            continue
+        toks = tuple(t for t in _norm_cjk_cached(branch).split() if t)
+        if not toks:
+            continue
+        out.append((toks, _extract_offset_qualifiers_cached(branch)))
+    return tuple(out)
 
 
 def extract_offset_source_qualifiers(pattern: str) -> list[str]:
     """Extract explicit platform or release-group qualifiers from an offset match pattern."""
-    low = (pattern or "").lower()
-    if not low.strip():
-        return []
-    found: list[str] = []
-    if "b-global" in low:
-        found.append("b-global")
-    for tok in re.split(r"[\s._,|/()\[\]-]+", low):
-        if tok and (tok in _OFFSET_SOURCE_QUALIFIERS or _WEB_GROUP_QUAL_RE.match(tok)) and tok not in found:
-            found.append(tok)
-    return found
+    return list(_extract_offset_qualifiers_cached(pattern or ""))
 
 
 def matches_offset_qualifiers(pattern: str, text_candidates: list[str] | str) -> bool:
     """Return True if all explicit platform/group qualifiers in pattern appear as standalone tokens in candidate texts."""
-    quals = extract_offset_source_qualifiers(pattern)
+    quals = _extract_offset_qualifiers_cached(pattern or "")
     if not quals:
         return True
     if isinstance(text_candidates, str):
@@ -544,36 +578,35 @@ def matches_offset_qualifiers(pattern: str, text_candidates: list[str] | str) ->
         joined = " ".join(str(t or "") for t in text_candidates).lower()
     if not joined.strip():
         return False
-    return all(re.search(rf"(?<![a-z0-9]){re.escape(q)}(?![a-z0-9])", joined) for q in quals)
+    return all(_qualifier_regex(q).search(joined) is not None for q in quals)
+
+
+def _matches_offset_branches(
+    branches: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...],
+    hay: str,
+    raw_low: str,
+) -> bool:
+    for toks, quals in branches:
+        if not all(tok in hay for tok in toks):
+            continue
+        if quals and not all(_qualifier_regex(q).search(raw_low) is not None for q in quals):
+            continue
+        return True
+    return False
 
 
 def matches_offset_pattern(pattern: str, text: str) -> bool:
     """Match offset pattern with space-AND and '|'-OR support across separators and CJK whitespace."""
-    def _norm_cjk(val: str) -> str:
-        collapsed = re.sub(r"[\s._-]+", " ", (val or "").strip().lower())
-        return re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", collapsed)
-
     raw_pat = (pattern or "").strip()
     if not raw_pat:
         return True
-    branches = [b.strip() for b in raw_pat.split("|") if b.strip()]
+    branches = _parse_offset_branches(raw_pat)
     if not branches:
         return True
-    hay = _norm_cjk(text)
+    hay = _norm_cjk_cached(text or "")
     if not hay:
         return False
-    raw_low = (text or "").lower()
-    for branch in branches:
-        b_norm = _norm_cjk(branch)
-        toks = [t for t in b_norm.split() if t]
-        if not toks:
-            continue
-        if not all(tok in hay for tok in toks):
-            continue
-        if not matches_offset_qualifiers(branch, raw_low):
-            continue
-        return True
-    return False
+    return _matches_offset_branches(branches, hay, (text or "").lower())
 
 
 def map_episode_with_offset_rules(
@@ -587,25 +620,55 @@ def map_episode_with_offset_rules(
     """Translate season/episode using enabled offset rename rules (via TMDB ID or pattern)."""
     if not rename_rules or episode <= 0:
         return season, episode
-    cand_texts = [t for t in text_candidates if t]
-    if tmdb_id:
-        cand_texts.append(f"tmdb={tmdb_id}")
+    cand_texts: list[str] | None = None
+    cand_norms: list[tuple[str, str]] | None = None
+    joined_low: str | None = None
+
     for rule in rename_rules:
         if not rule.get("enabled", True) or rule.get("mode", "offset") != "offset":
             continue
+        if season != int(rule.get("source_season", 1)):
+            continue
+        max_ep = int(rule.get("max_source_ep") or 0)
+        if max_ep > 0 and episode > max_ep:
+            continue
+        offset = int(rule.get("episode_offset", 0))
+        if episode + offset <= 0:
+            continue
+
+        if cand_texts is None:
+            cand_texts = [t for t in text_candidates if t]
+            if tmdb_id:
+                cand_texts.append(f"tmdb={tmdb_id}")
+
         r_tid = rule.get("tmdb_id")
         pat = (rule.get("match_pattern") or "").strip()
-        qual_ok = matches_offset_qualifiers(pat, cand_texts)
-        tid_match = bool(r_tid and tmdb_id and int(r_tid) == int(tmdb_id)) and qual_ok
-        pat_match = bool(pat) and any(matches_offset_pattern(pat, txt) for txt in cand_texts)
-        if (tid_match or pat_match) and season == int(rule.get("source_season", 1)):
-            max_ep = int(rule.get("max_source_ep") or 0)
-            if max_ep > 0 and episode > max_ep:
-                continue
-            target_s = int(rule.get("target_season", season))
-            offset = int(rule.get("episode_offset", 0))
-            if episode + offset > 0:
-                return target_s, episode + offset
+
+        matched = False
+        if r_tid and tmdb_id and int(r_tid) == int(tmdb_id):
+            quals = _extract_offset_qualifiers_cached(pat)
+            if not quals:
+                matched = True
+            else:
+                if joined_low is None:
+                    joined_low = " ".join(cand_texts).lower()
+                matched = bool(joined_low.strip()) and all(
+                    _qualifier_regex(q).search(joined_low) is not None for q in quals
+                )
+
+        if not matched and pat:
+            branches = _parse_offset_branches(pat)
+            if branches:
+                if cand_norms is None:
+                    cand_norms = [
+                        (hay, txt.lower())
+                        for txt in cand_texts
+                        if (hay := _norm_cjk_cached(txt))
+                    ]
+                matched = any(_matches_offset_branches(branches, hay, raw_low) for hay, raw_low in cand_norms)
+
+        if matched:
+            return int(rule.get("target_season", season)), episode + offset
     return season, episode
 
 

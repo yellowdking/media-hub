@@ -1,7 +1,7 @@
 """Structured parser for multi-site PT RSS torrent titles and metadata."""
 
 import re
-from copy import deepcopy
+from dataclasses import replace
 from functools import lru_cache
 
 from app.domain.models import ParsedTorrent, norm_title
@@ -702,10 +702,16 @@ def parse_torrent_title(
     enclosure_bytes: int = 0,
 ) -> ParsedTorrent:
     """Parse raw PT RSS title and metadata into structured fields (memoized)."""
-    return deepcopy(_cached_parse_torrent(raw_title or "", site_name or "", rss_category or "", int(enclosure_bytes or 0)))
+    p = _cached_parse_torrent(raw_title or "", site_name or "", rss_category or "", int(enclosure_bytes or 0))
+    return replace(
+        p,
+        cn_aliases=list(p.cn_aliases),
+        episodes=list(p.episodes),
+        hdr_types=list(p.hdr_types),
+    )
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=8192)
 def _cached_parse_torrent(
     raw_title: str,
     site_name: str,

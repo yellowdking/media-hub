@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -2120,6 +2121,15 @@ class EmbyRepo:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._cache_lock = threading.Lock()
+        self._episodes_cache: (
+            tuple[dict[str, dict[tuple[int, int], dict[str, Any]]], dict[int, dict[tuple[int, int], dict[str, Any]]]]
+            | None
+        ) = None
+
+    def _invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._episodes_cache = None
 
     def replace_snapshot(self, series_rows: list[dict[str, Any]], episode_rows: list[dict[str, Any]]) -> dict[str, int]:
         now = utc_now_iso()
@@ -2220,6 +2230,7 @@ class EmbyRepo:
                     """,
                     to_insert,
                 )
+        self._invalidate_cache()
         return {"series_count": len(series_rows), "episode_count": len(episode_rows)}
 
     def list_series(self, *, library_codes: list[str] | None = None, status: str | None = None) -> list[dict[str, Any]]:
@@ -2239,36 +2250,44 @@ class EmbyRepo:
     def get_all_episodes_map(
         self,
     ) -> tuple[dict[str, dict[tuple[int, int], dict[str, Any]]], dict[int, dict[tuple[int, int], dict[str, Any]]]]:
-        with self.db.transaction() as conn:
-            rows = _rows_to_dicts(
-                conn.execute(
+        with self._cache_lock:
+            cached = self._episodes_cache
+        if cached is None:
+            with self.db.transaction() as conn:
+                rows = conn.execute(
                     """
-                    SELECT e.*, l.tmdb_id
+                    SELECT e.emby_series_id, e.season, e.episode, e.resolution, e.is_hdr, e.is_hfr, e.path, l.tmdb_id
                     FROM emby_episodes e
                     JOIN emby_library l ON l.emby_series_id = e.emby_series_id
                     """
                 ).fetchall()
-            )
-        by_sid: dict[str, dict[tuple[int, int], dict[str, Any]]] = {}
-        by_tmdb: dict[int, dict[tuple[int, int], dict[str, Any]]] = {}
-        for r in rows:
-            key = (int(r["season"]), int(r["episode"]))
-            sid = str(r["emby_series_id"])
-            ep_info = {
-                "season": key[0],
-                "episode": key[1],
-                "resolution": r.get("resolution") or "",
-                "is_hdr": bool(r.get("is_hdr")),
-                "is_hfr": bool(r.get("is_hfr")),
-                "path": r.get("path") or "",
-            }
-            by_sid.setdefault(sid, {})[key] = ep_info
-            tid = r.get("tmdb_id")
-            if tid is not None:
-                cur = by_tmdb.setdefault(int(tid), {}).get(key)
-                if cur is None or _ep_rank(ep_info) > _ep_rank(cur):
-                    by_tmdb[int(tid)][key] = ep_info
-        return by_sid, by_tmdb
+            by_sid: dict[str, dict[tuple[int, int], dict[str, Any]]] = {}
+            by_tmdb: dict[int, dict[tuple[int, int], dict[str, Any]]] = {}
+            for r in rows:
+                key = (int(r[1]), int(r[2]))
+                sid = str(r[0])
+                ep_info = {
+                    "season": key[0],
+                    "episode": key[1],
+                    "resolution": r[3] or "",
+                    "is_hdr": bool(r[4]),
+                    "is_hfr": bool(r[5]),
+                    "path": r[6] or "",
+                }
+                by_sid.setdefault(sid, {})[key] = ep_info
+                tid = r[7]
+                if tid is not None:
+                    cur = by_tmdb.setdefault(int(tid), {}).get(key)
+                    if cur is None or _ep_rank(ep_info) > _ep_rank(cur):
+                        by_tmdb[int(tid)][key] = ep_info
+            cached = (by_sid, by_tmdb)
+            with self._cache_lock:
+                self._episodes_cache = cached
+        c_sid, c_tmdb = cached
+        return (
+            {k: dict(v) for k, v in c_sid.items()},
+            {k: dict(v) for k, v in c_tmdb.items()},
+        )
 
     def delete_series(self, emby_series_id: str) -> bool:
         sid = str(emby_series_id or "").strip()
@@ -2277,7 +2296,10 @@ class EmbyRepo:
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM emby_episodes WHERE emby_series_id = ?", (sid,))
             cur = conn.execute("DELETE FROM emby_library WHERE emby_series_id = ?", (sid,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            self._invalidate_cache()
+        return deleted
 
     def library_counts(self) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
