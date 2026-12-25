@@ -12,6 +12,7 @@ from app.db.repositories import (
     FeedsRepo,
     GapIgnoresRepo,
     GapScanRecordsRepo,
+    LowRatingAlertsRepo,
     PendingIdentRepo,
     QbRepo,
     RenamerRepo,
@@ -45,6 +46,7 @@ class ServiceContainer:
     mappings_repo: TmdbMappingsRepo
     subs_repo: SubscriptionsRepo
     pending_ident_repo: PendingIdentRepo
+    low_rating_alerts_repo: LowRatingAlertsRepo
     downloads_repo: DownloadsRepo
     qb_repo: QbRepo
     renamer_repo: RenamerRepo
@@ -78,6 +80,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
     mappings_repo = TmdbMappingsRepo(db)
     subs_repo = SubscriptionsRepo(db)
     pending_ident_repo = PendingIdentRepo(db)
+    low_rating_alerts_repo = LowRatingAlertsRepo(db)
     downloads_repo = DownloadsRepo(db)
     qb_repo = QbRepo(db)
     renamer_repo = RenamerRepo(db)
@@ -132,6 +135,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         tmdb_resolver=tmdb_resolver,
         icons_dir=icons_dir,
         gap_ignores_repo=gap_ignores_repo,
+        low_rating_alerts_repo=low_rating_alerts_repo,
     )
     wall_service.qb_manager_service = qb_manager_service
     qb_manager_service.wall_service = wall_service
@@ -174,6 +178,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         tmdb_resolver=tmdb_resolver,
         library_service=library_service,
     )
+    wall_service.cd2_cleanup_service = cd2_cleanup_service
     hotlist_service = HotlistService(
         settings_repo=settings_repo,
         catalog_repo=catalog_repo,
@@ -184,6 +189,8 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         downloads_repo=downloads_repo,
         tmdb_resolver=tmdb_resolver,
         wall_service=wall_service,
+        low_rating_alerts_repo=low_rating_alerts_repo,
+        cd2_cleanup_service=cd2_cleanup_service,
     )
 
     scheduler = BackgroundScheduler()
@@ -209,6 +216,7 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         mappings_repo=mappings_repo,
         subs_repo=subs_repo,
         pending_ident_repo=pending_ident_repo,
+        low_rating_alerts_repo=low_rating_alerts_repo,
         downloads_repo=downloads_repo,
         qb_repo=qb_repo,
         renamer_repo=renamer_repo,

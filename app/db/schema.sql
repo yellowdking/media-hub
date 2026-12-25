@@ -122,6 +122,24 @@ CREATE TABLE IF NOT EXISTS pending_identifications (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS low_rating_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tmdb_id INTEGER NOT NULL,
+    tmdb_kind TEXT NOT NULL DEFAULT 'tv',
+    title TEXT NOT NULL,
+    douban_id TEXT NOT NULL DEFAULT '',
+    douban_rating REAL NOT NULL DEFAULT 0.0,
+    douban_rating_count INTEGER NOT NULL DEFAULT 0,
+    min_rating REAL NOT NULL DEFAULT 6.5,
+    emby_path TEXT NOT NULL DEFAULT '',
+    cloud_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'dropped', 'kept')),
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(tmdb_id, tmdb_kind)
+);
+
 CREATE TABLE IF NOT EXISTS download_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tmdb_id INTEGER,
@@ -299,6 +317,7 @@ CREATE INDEX IF NOT EXISTS idx_downloads_tmdb ON download_records(tmdb_id, tmdb_
 CREATE INDEX IF NOT EXISTS idx_downloads_status ON download_records(status, cleanup_status);
 CREATE INDEX IF NOT EXISTS idx_pending_ident_status ON pending_identifications(status);
 CREATE INDEX IF NOT EXISTS idx_pending_ident_hash ON pending_identifications(torrent_hash);
+CREATE INDEX IF NOT EXISTS idx_low_rating_status ON low_rating_alerts(status);
 CREATE INDEX IF NOT EXISTS idx_emby_lib_tmdb ON emby_library(tmdb_id);
 
 CREATE TABLE IF NOT EXISTS rss_rules (

@@ -83,6 +83,11 @@ class ClearMappingReq(BaseModel):
     norm_keys: list[str] = []
 
 
+class DropLowRatingReq(BaseModel):
+    delete_cloud: bool = True
+    delete_qb: bool | None = None
+
+
 @router.get("")
 def get_wall(
     request: Request,
@@ -295,6 +300,42 @@ def update_hotlist(payload: HotlistConfigReq, request: Request) -> dict[str, Any
 async def sync_hotlist_now(request: Request) -> dict[str, Any]:
     c = request.app.state.container
     return await asyncio.to_thread(c.hotlist_service.sync_now, force=True)
+
+
+@router.get("/low-rating")
+def list_low_rating(request: Request) -> dict[str, Any]:
+    items = request.app.state.container.wall_service.list_low_rating_alerts()
+    return {"count": len(items), "items": items}
+
+
+@router.post("/low-rating/scan")
+async def scan_low_rating_now(request: Request) -> dict[str, Any]:
+    c = request.app.state.container
+    res = await asyncio.to_thread(c.hotlist_service.check_low_rating_subscriptions, force=True)
+    items = c.wall_service.list_low_rating_alerts()
+    return {**res, "count": len(items), "items": items}
+
+
+@router.post("/low-rating/{alert_id}/drop")
+async def drop_low_rating(alert_id: int, payload: DropLowRatingReq, request: Request) -> dict[str, Any]:
+    c = request.app.state.container
+    try:
+        return await asyncio.to_thread(
+            c.wall_service.drop_low_rating_alert,
+            alert_id,
+            delete_cloud=payload.delete_cloud,
+            delete_qb=payload.delete_qb,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/low-rating/{alert_id}/keep")
+def keep_low_rating(alert_id: int, request: Request) -> dict[str, Any]:
+    try:
+        return request.app.state.container.wall_service.keep_low_rating_alert(alert_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/poster/tmdb")

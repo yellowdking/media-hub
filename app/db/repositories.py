@@ -1199,6 +1199,133 @@ class PendingIdentRepo:
         return row is not None
 
 
+class LowRatingAlertsRepo:
+    """Repository for low-rating show alerts awaiting user drop/keep confirmation."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def list(self, status: str = "pending") -> list[dict[str, Any]]:
+        sql = "SELECT * FROM low_rating_alerts"
+        params: list[Any] = []
+        if status and status != "all":
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY updated_at DESC, id DESC"
+        with self.db.transaction() as conn:
+            return _rows_to_dicts(conn.execute(sql, params).fetchall())
+
+    def get(self, alert_id: int) -> dict[str, Any] | None:
+        with self.db.transaction() as conn:
+            return _row_to_dict(
+                conn.execute("SELECT * FROM low_rating_alerts WHERE id = ?", (int(alert_id),)).fetchone()
+            )
+
+    def get_by_tmdb(self, tmdb_id: int, tmdb_kind: str = "tv") -> dict[str, Any] | None:
+        with self.db.transaction() as conn:
+            return _row_to_dict(
+                conn.execute(
+                    "SELECT * FROM low_rating_alerts WHERE tmdb_id = ? AND tmdb_kind = ?",
+                    (int(tmdb_id), tmdb_kind),
+                ).fetchone()
+            )
+
+    def upsert_pending(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        tid = int(data["tmdb_id"])
+        tkind = str(data.get("tmdb_kind") or "tv")
+        with self.db.transaction() as conn:
+            existing = _row_to_dict(
+                conn.execute(
+                    "SELECT * FROM low_rating_alerts WHERE tmdb_id = ? AND tmdb_kind = ?",
+                    (tid, tkind),
+                ).fetchone()
+            )
+            if existing is not None:
+                if existing["status"] in ("kept", "dropped"):
+                    return existing
+                conn.execute(
+                    """
+                    UPDATE low_rating_alerts
+                    SET title = ?,
+                        douban_id = COALESCE(NULLIF(?, ''), douban_id),
+                        douban_rating = ?,
+                        douban_rating_count = ?,
+                        min_rating = ?,
+                        emby_path = COALESCE(NULLIF(?, ''), emby_path),
+                        cloud_path = COALESCE(NULLIF(?, ''), cloud_path),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(data.get("title") or existing["title"]),
+                        str(data.get("douban_id") or ""),
+                        round(float(data.get("douban_rating") or 0.0), 1),
+                        int(data.get("douban_rating_count") or 0),
+                        round(float(data.get("min_rating") or 6.5), 1),
+                        str(data.get("emby_path") or ""),
+                        str(data.get("cloud_path") or ""),
+                        now,
+                        int(existing["id"]),
+                    ),
+                )
+                aid = int(existing["id"])
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO low_rating_alerts(
+                        tmdb_id, tmdb_kind, title, douban_id, douban_rating,
+                        douban_rating_count, min_rating, emby_path, cloud_path,
+                        status, last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
+                    """,
+                    (
+                        tid,
+                        tkind,
+                        str(data.get("title") or f"TMDB {tid}"),
+                        str(data.get("douban_id") or ""),
+                        round(float(data.get("douban_rating") or 0.0), 1),
+                        int(data.get("douban_rating_count") or 0),
+                        round(float(data.get("min_rating") or 6.5), 1),
+                        str(data.get("emby_path") or ""),
+                        str(data.get("cloud_path") or ""),
+                        now,
+                        now,
+                    ),
+                )
+                aid = int(cur.lastrowid)
+        return self.get(aid)
+
+    def mark_status(
+        self,
+        alert_id: int,
+        status: str,
+        *,
+        cloud_path: str | None = None,
+        last_error: str = "",
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            if cloud_path is not None:
+                conn.execute(
+                    "UPDATE low_rating_alerts SET status = ?, cloud_path = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                    (status, cloud_path, last_error[:300], now, int(alert_id)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE low_rating_alerts SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                    (status, last_error[:300], now, int(alert_id)),
+                )
+        return self.get(alert_id)
+
+    def delete_pending_by_tmdb(self, tmdb_id: int, tmdb_kind: str = "tv") -> None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                "DELETE FROM low_rating_alerts WHERE tmdb_id = ? AND tmdb_kind = ? AND status = 'pending'",
+                (int(tmdb_id), tmdb_kind),
+            )
+
+
 class DownloadsRepo:
     """Persist download pushes, upgrades, and cleanup tracking."""
 
@@ -2142,6 +2269,15 @@ class EmbyRepo:
                 if cur is None or _ep_rank(ep_info) > _ep_rank(cur):
                     by_tmdb[int(tid)][key] = ep_info
         return by_sid, by_tmdb
+
+    def delete_series(self, emby_series_id: str) -> bool:
+        sid = str(emby_series_id or "").strip()
+        if not sid:
+            return False
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM emby_episodes WHERE emby_series_id = ?", (sid,))
+            cur = conn.execute("DELETE FROM emby_library WHERE emby_series_id = ?", (sid,))
+            return cur.rowcount > 0
 
     def library_counts(self) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:

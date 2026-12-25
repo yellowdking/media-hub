@@ -16,11 +16,65 @@ from app.domain.models import norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import VIDEO_EXTS
 from app.domain.spec import map_episode_with_offset_rules
+from app.domain.target_scope import is_torrent_in_chase_scope, list_chase_targets
 
 logger = logging.getLogger(__name__)
-_TMDB_TAG_ID_RE = re.compile(r"(?:\[tmdb=|\{tmdb-|\[tmdbid=)(\d+)", re.IGNORECASE)
+_TMDB_TAG_ID_RE = re.compile(r"(?:\[tmdb=|\{tmdb-|\[tmdbid=|tmdb[=-])(\d+)", re.IGNORECASE)
 _TMDB_TAG_RE = re.compile(r"[-.\s]*(?:\[tmdb=\d+\]|\{tmdb-\d+\}|\[tmdbid=\d+\])", re.IGNORECASE)
 _MEDIA_DIR_NAMES = {"embymedia", "media", "emby", "video", "library"}
+
+
+def normalize_media_library_dir(raw: str) -> str:
+    """Normalize a CloudDrive2 media library root path (rejecting traversal segments)."""
+    text = (raw or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    raw_parts = [p for p in text.split("/") if p]
+    if not raw_parts or any(p in (".", "..") for p in raw_parts):
+        return ""
+    return "/" + "/".join(raw_parts)
+
+
+def is_safe_media_delete_path(
+    cloud_path: str,
+    media_library_dir: str,
+    tmdb_id: int,
+    expected_emby_basename: str = "",
+) -> tuple[bool, str]:
+    """Enforce strict safety redlines before calling CloudDrive2 DeleteFile on a show directory."""
+    norm_root = normalize_media_library_dir(media_library_dir)
+    if not norm_root:
+        return False, "未配置有效的媒体库目录"
+    root_parts = [p for p in norm_root.split("/") if p]
+    if len(root_parts) < 2:
+        return False, "媒体库目录至少需包含两级路径"
+
+    raw_cloud = (cloud_path or "").strip().replace("\\", "/")
+    if not raw_cloud:
+        return False, "网盘目录为空"
+    raw_parts = [p for p in raw_cloud.split("/") if p]
+    if not raw_parts or any(p in (".", "..") for p in raw_parts):
+        return False, "网盘目录包含非法路径段"
+    norm_cloud = "/" + "/".join(raw_parts)
+
+    if not norm_cloud.startswith(norm_root + "/"):
+        return False, "目标目录不在已配置的媒体库目录下"
+
+    rel_parts = [p for p in norm_cloud[len(norm_root) + 1 :].split("/") if p]
+    if len(rel_parts) < 2:
+        return False, "拒绝删除根目录或一级媒体库分类目录"
+
+    base = rel_parts[-1]
+    tag_m = _TMDB_TAG_ID_RE.search(base)
+    if tag_m:
+        if int(tag_m.group(1)) != int(tmdb_id):
+            return False, f"目录 TMDB 编号 ({tag_m.group(1)}) 与目标 ({tmdb_id}) 不一致"
+        return True, norm_cloud
+
+    exp_base = (expected_emby_basename or "").strip()
+    if len(exp_base) >= 2 and base == exp_base:
+        return True, norm_cloud
+    return False, "目录名缺少匹配的 TMDB 编号或 Emby 剧集目录名"
 
 
 def map_local_to_cloud(save_path: str, rel_file: str, mappings: list[dict[str, Any]]) -> str | None:
@@ -626,6 +680,272 @@ class Cd2CleanupService:
                     }
         return None
 
+    @staticmethod
+    def _low_rating_settings_view(cfg: dict[str, Any]) -> dict[str, Any]:
+        raw_min = cfg.get("low_rating_min_score")
+        min_score: float | None = None
+        if raw_min is not None and str(raw_min).strip() != "":
+            try:
+                val = round(float(raw_min), 1)
+                if val > 0:
+                    min_score = val
+            except (TypeError, ValueError):
+                min_score = None
+        return {
+            "low_rating_enabled": bool(cfg.get("low_rating_enabled", True)),
+            "media_library_dir": normalize_media_library_dir(str(cfg.get("media_library_dir") or "")),
+            "low_rating_min_score": min_score,
+            "low_rating_delete_qb": bool(cfg.get("low_rating_delete_qb", True)),
+        }
+
+    def resolve_media_cloud_path(
+        self,
+        tmdb_id: int,
+        *,
+        tmdb_kind: str = "tv",
+        emby_path: str = "",
+        media_library_dir: str = "",
+        allow_live_emby: bool = False,
+    ) -> tuple[str, str, str]:
+        """Map a show's Emby series path to its validated CloudDrive2 media directory path."""
+        cfg = self.settings_repo.get("clouddrive2")
+        norm_root = normalize_media_library_dir(media_library_dir or str(cfg.get("media_library_dir") or ""))
+        emby_sid = ""
+        resolved_emby = (emby_path or "").strip()
+
+        if not resolved_emby and self.emby_repo is not None:
+            for row in self.emby_repo.list_series():
+                if row.get("tmdb_id") is not None and int(row["tmdb_id"]) == int(tmdb_id):
+                    emby_sid = str(row.get("emby_series_id") or "")
+                    resolved_emby = str(row.get("path") or "").strip()
+                    if resolved_emby:
+                        break
+        elif resolved_emby and self.emby_repo is not None:
+            for row in self.emby_repo.list_series():
+                if row.get("tmdb_id") is not None and int(row["tmdb_id"]) == int(tmdb_id):
+                    emby_sid = str(row.get("emby_series_id") or "")
+                    break
+
+        if not resolved_emby and allow_live_emby and self.library_service is not None:
+            try:
+                emby_client = self.library_service.get_emby_client()
+                if emby_client is not None:
+                    for item in emby_client.list_series():
+                        pid = (item.get("ProviderIds") or {}).get("Tmdb")
+                        if pid and str(pid).isdigit() and int(pid) == int(tmdb_id) and item.get("Path"):
+                            emby_sid = str(item.get("Id") or "")
+                            resolved_emby = str(item["Path"]).strip()
+                            break
+            except Exception as exc:
+                logger.debug("实时查询 Emby 剧集路径失败 (tmdb=%s): %s", tmdb_id, exc)
+
+        if not resolved_emby or not norm_root:
+            return emby_sid, resolved_emby, ""
+
+        norm_emby = "/" + resolved_emby.replace("\\", "/").strip("/")
+        parts = [p for p in norm_emby.split("/") if p]
+        if len(parts) < 2:
+            return emby_sid, resolved_emby, ""
+
+        root_base = posixpath.basename(norm_root).lower()
+        low_parts = [p.lower() for p in parts]
+        candidate = ""
+        if root_base in low_parts:
+            idx = low_parts.index(root_base)
+            rel = parts[idx + 1 :]
+            if len(rel) >= 2:
+                candidate = norm_root + "/" + "/".join(rel)
+        if not candidate:
+            candidate = norm_root + "/" + "/".join(parts[-2:])
+
+        ok, safe_or_err = is_safe_media_delete_path(
+            candidate,
+            norm_root,
+            int(tmdb_id),
+            expected_emby_basename=parts[-1],
+        )
+        return emby_sid, resolved_emby, (safe_or_err if ok else "")
+
+    def delete_low_rating_media(
+        self,
+        tmdb_id: int,
+        tmdb_kind: str = "tv",
+        *,
+        delete_cloud: bool = True,
+        delete_qb: bool | None = None,
+        subs_repo: Any = None,
+        pending_ident_repo: Any = None,
+        catalog_repo: Any = None,
+        cloud_path_override: str = "",
+        emby_path_override: str = "",
+    ) -> dict[str, Any]:
+        """Drop subscription, optionally delete qB chase tasks, and move CD2 media dir to recycle bin."""
+        tid = int(tmdb_id)
+        tkind = str(tmdb_kind or "tv")
+        cfg = self.settings_repo.get("clouddrive2")
+        eff_delete_qb = bool(cfg.get("low_rating_delete_qb", True)) if delete_qb is None else bool(delete_qb)
+        norm_root = normalize_media_library_dir(str(cfg.get("media_library_dir") or ""))
+
+        # 1. Mark subscription ignored so hotlist/auto-sub will never re-enroll it
+        if subs_repo is not None:
+            existing_sub = subs_repo.get(tid, tkind)
+            if existing_sub is not None:
+                subs_repo.set_status(tid, tkind, "ignored")
+            else:
+                cat_row = catalog_repo.get(tid, tkind) if catalog_repo is not None else None
+                subs_repo.upsert(
+                    {
+                        "tmdb_id": tid,
+                        "tmdb_kind": tkind,
+                        "category": (cat_row or {}).get("category", "tv"),
+                        "title": (cat_row or {}).get("title", f"TMDB {tid}"),
+                        "poster_path": (cat_row or {}).get("poster_path", ""),
+                        "status": "ignored",
+                        "source": "manual",
+                    }
+                )
+
+        errors: list[str] = []
+        qb_deleted = 0
+        qb_errors: list[str] = []
+
+        # 2. Delete active/seeding chase torrents in qBittorrent for this show
+        if eff_delete_qb:
+            chase_targets = list_chase_targets(self.settings_repo)
+            for client_cfg in self.qb_repo.list_clients(enabled_only=True):
+                cname = client_cfg["name"]
+                try:
+                    torrents = self.qb_pool.list_torrents(client_cfg)
+                except Exception as exc:
+                    qb_errors.append(f"{cname}: {exc}")
+                    continue
+                for t in torrents:
+                    if chase_targets and not is_torrent_in_chase_scope(chase_targets, cname, t):
+                        continue
+                    t_hash = str(getattr(t, "hash", "") or "")
+                    t_name = str(getattr(t, "name", "") or "")
+                    if not t_hash:
+                        continue
+                    dl_rec = self.downloads_repo.find_by_hash(t_hash)
+                    matched = False
+                    if (
+                        dl_rec is not None
+                        and dl_rec.get("tmdb_id") is not None
+                        and int(dl_rec["tmdb_id"]) == tid
+                        and str(dl_rec.get("tmdb_kind") or "tv") == tkind
+                    ):
+                        matched = True
+                    else:
+                        tag_m = _TMDB_TAG_ID_RE.search(t_name)
+                        if tag_m:
+                            matched = int(tag_m.group(1)) == tid
+                        elif self.tmdb_resolver is not None and t_name:
+                            res = self.tmdb_resolver.resolve_parsed(parse_torrent_title(t_name), allow_api=False)
+                            if (
+                                res.get("confident")
+                                and res.get("tmdb_id")
+                                and int(res["tmdb_id"]) == tid
+                                and str(res.get("tmdb_kind") or "tv") == tkind
+                            ):
+                                matched = True
+                    if not matched:
+                        continue
+                    try:
+                        self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=True)
+                        self.qb_repo.delete_seeding_state(f"{cname}:{t_hash}")
+                        if dl_rec is not None:
+                            self.downloads_repo.update(
+                                int(dl_rec["id"]),
+                                {"status": "completed", "cleanup_status": "cleaned"},
+                            )
+                        if pending_ident_repo is not None:
+                            pending_ident_repo.dismiss_by_hash(t_hash)
+                        qb_deleted += 1
+                    except Exception as exc:
+                        qb_errors.append(f"{cname}/{t_name[:40]}: {exc}")
+            errors.extend(qb_errors)
+
+        # 3. Delete cloud media directory via CloudDrive2 (recycle bin only)
+        cloud_status = "skipped"
+        cloud_error = ""
+        final_cloud_path = ""
+        if delete_cloud:
+            emby_sid, emby_path, resolved_cloud = self.resolve_media_cloud_path(
+                tid,
+                tmdb_kind=tkind,
+                emby_path=emby_path_override,
+                media_library_dir=norm_root,
+                allow_live_emby=True,
+            )
+            candidate_cloud = resolved_cloud or (cloud_path_override or "").strip()
+            final_cloud_path = candidate_cloud
+            if not norm_root:
+                cloud_status = "skipped_no_dir"
+                cloud_error = "请先在网盘清理中配置媒体库目录"
+                errors.append(cloud_error)
+            elif not candidate_cloud:
+                cloud_status = "skipped_not_found"
+            else:
+                exp_base = posixpath.basename(emby_path.replace("\\", "/").rstrip("/")) if emby_path else ""
+                ok_safe, safe_or_reason = is_safe_media_delete_path(
+                    candidate_cloud,
+                    norm_root,
+                    tid,
+                    expected_emby_basename=exp_base,
+                )
+                if not ok_safe:
+                    cloud_status = "blocked"
+                    cloud_error = safe_or_reason
+                    errors.append(cloud_error)
+                else:
+                    final_cloud_path = safe_or_reason
+                    cd2 = self.get_client()
+                    if cd2 is None:
+                        cloud_status = "error"
+                        cloud_error = "CloudDrive2 未配置地址或 Token"
+                        errors.append(cloud_error)
+                    else:
+                        try:
+                            hit = cd2.find_file_by_path(safe_or_reason)
+                        except Exception as exc:
+                            hit = None
+                            cloud_status = "error"
+                            cloud_error = f"查询网盘目录失败: {exc}"
+                            errors.append(cloud_error)
+                        if not cloud_error:
+                            if hit is None:
+                                cloud_status = "already_absent"
+                            elif not hit.get("is_dir"):
+                                cloud_status = "blocked"
+                                cloud_error = "目标路径不是目录，拒绝删除"
+                                errors.append(cloud_error)
+                            else:
+                                try:
+                                    del_ok, del_msg = cd2.delete_file(safe_or_reason)
+                                except Exception as exc:
+                                    del_ok, del_msg = False, f"CD2 删除失败: {exc}"
+                                if del_ok:
+                                    cloud_status = "already_absent" if "不存在" in str(del_msg or "") else "deleted"
+                                    if emby_sid and self.emby_repo is not None:
+                                        self.emby_repo.delete_series(emby_sid)
+                                else:
+                                    cloud_status = "error"
+                                    cloud_error = str(del_msg or "CD2 删除失败")
+                                    errors.append(cloud_error)
+
+        return {
+            "ok": not bool(errors),
+            "tmdb_id": tid,
+            "tmdb_kind": tkind,
+            "subscription_ignored": True,
+            "qb_deleted": qb_deleted,
+            "qb_errors": qb_errors,
+            "cloud_status": cloud_status,
+            "cloud_path": final_cloud_path,
+            "cloud_error": cloud_error,
+            "errors": errors,
+        }
+
     def check_and_cleanup(self, *, execute: bool = True, respect_cooldown: bool = False) -> dict[str, Any]:
         with self._lock:
             return self._check_and_cleanup_locked(execute=execute, respect_cooldown=respect_cooldown)
@@ -650,11 +970,14 @@ class Cd2CleanupService:
                 seen_t.add(key)
                 cleanup_targets.append({"client_name": cn, "category": cat})
 
+        lr_view = self._low_rating_settings_view(cfg)
+
         if not cfg.get("enabled"):
             return {
                 "enabled": False,
                 "dry_run": dry_run,
                 "cleanup_targets": cleanup_targets,
+                **lr_view,
                 "checked": 0,
                 "verified": 0,
                 "deleted": 0,
@@ -666,6 +989,7 @@ class Cd2CleanupService:
                 "enabled": True,
                 "dry_run": dry_run,
                 "cleanup_targets": [],
+                **lr_view,
                 "message": "未选择清理目标",
                 "checked": 0,
                 "verified": 0,
@@ -679,6 +1003,7 @@ class Cd2CleanupService:
                 "enabled": True,
                 "dry_run": dry_run,
                 "cleanup_targets": cleanup_targets,
+                **lr_view,
                 "error": "CloudDrive2 未配置地址或 Token",
                 "checked": 0,
                 "verified": 0,
@@ -708,6 +1033,7 @@ class Cd2CleanupService:
                     "enabled": True,
                     "dry_run": dry_run,
                     "cleanup_targets": cleanup_targets,
+                    **lr_view,
                     "error": self.last_error,
                     "checked": 0,
                     "verified": 0,
@@ -744,6 +1070,7 @@ class Cd2CleanupService:
                     "enabled": True,
                     "dry_run": dry_run,
                     "cleanup_targets": cleanup_targets,
+                    **lr_view,
                     "checked": 0,
                     "verified": 0,
                     "deleted": 0,
@@ -1044,6 +1371,7 @@ class Cd2CleanupService:
             "enabled": True,
             "dry_run": dry_run,
             "cleanup_targets": cleanup_targets,
+            **lr_view,
             "checked": checked,
             "verified": verified,
             "deleted": deleted,

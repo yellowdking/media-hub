@@ -18,6 +18,7 @@ from starlette.background import BackgroundTask
 from app.clients.clouddrive2 import CloudDrive2Client
 from app.clients.emby import EmbyClient
 from app.clients.tmdb import TmdbClient
+from app.services.cd2_cleanup_service import normalize_media_library_dir
 from app.settings import APP_VERSION
 
 router = APIRouter(prefix="/api/library", tags=["library"])
@@ -280,6 +281,14 @@ def get_settings_view(request: Request) -> dict[str, Any]:
             "require_seeding_stopped": bool(cd2.get("require_seeding_stopped", True)),
             "min_completed_minutes": int(cd2.get("min_completed_minutes", 5)),
             "delete_files": bool(cd2.get("delete_files", True)),
+            "low_rating_enabled": bool(cd2.get("low_rating_enabled", True)),
+            "media_library_dir": normalize_media_library_dir(str(cd2.get("media_library_dir") or "")),
+            "low_rating_min_score": (
+                round(float(cd2["low_rating_min_score"]), 1)
+                if cd2.get("low_rating_min_score") not in (None, "", 0, 0.0)
+                else None
+            ),
+            "low_rating_delete_qb": bool(cd2.get("low_rating_delete_qb", True)),
         },
     }
 
@@ -384,6 +393,29 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
             cur["min_completed_minutes"] = max(0, int(payload.clouddrive2["min_completed_minutes"]))
         if "delete_files" in payload.clouddrive2:
             cur["delete_files"] = bool(payload.clouddrive2["delete_files"])
+        if "low_rating_enabled" in payload.clouddrive2:
+            cur["low_rating_enabled"] = bool(payload.clouddrive2["low_rating_enabled"])
+        if "media_library_dir" in payload.clouddrive2:
+            raw_dir = str(payload.clouddrive2.get("media_library_dir") or "").strip()
+            if not raw_dir:
+                cur["media_library_dir"] = ""
+            else:
+                norm_dir = normalize_media_library_dir(raw_dir)
+                if not norm_dir or len([p for p in norm_dir.split("/") if p]) < 2:
+                    raise HTTPException(status_code=400, detail="媒体库目录格式无效，如 /115open/embymedia")
+                cur["media_library_dir"] = norm_dir
+        if "low_rating_min_score" in payload.clouddrive2:
+            raw_score = payload.clouddrive2.get("low_rating_min_score")
+            if raw_score is None or str(raw_score).strip() == "":
+                cur["low_rating_min_score"] = None
+            else:
+                try:
+                    sc = float(raw_score)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail="最低评分格式无效") from exc
+                cur["low_rating_min_score"] = None if sc <= 0 else round(max(1.0, min(9.5, sc)), 1)
+        if "low_rating_delete_qb" in payload.clouddrive2:
+            cur["low_rating_delete_qb"] = bool(payload.clouddrive2["low_rating_delete_qb"])
         sr.set("clouddrive2", cur)
 
     return get_settings_view(request)

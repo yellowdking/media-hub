@@ -301,6 +301,18 @@ async function renderHomeWall(refreshQb = false) {
     </div>
   ` : "";
 
+  const lowRatingBanner = (data.low_rating_count || 0) > 0 ? `
+    <div class="panel alert-panel">
+      <div class="alert-item">
+        <div class="row" style="gap:8px">
+          <span class="tag tag-err">低分剧集</span>
+          <strong>${data.low_rating_count} 部</strong>
+        </div>
+        <button class="btn btn-xs btn-primary" onclick="openLowRatingDrawer()">逐条处理</button>
+      </div>
+    </div>
+  ` : "";
+
   const cardsHtml = (data.cards || []).map((c) => renderPosterCard(c, false)).join("");
   const catBtnsHtml = CAT_TABS.map(([k, lbl]) => `<button class="seg-btn ${wallCat === k ? "active" : ""}" onclick="setWallCat('${k}')">${lbl} (${data.counts[k] ?? 0})</button>`).join("");
   const emptyWallHtml = data.has_tmdb_key === false && data.pending_ident_count === 0
@@ -310,6 +322,7 @@ async function renderHomeWall(refreshQb = false) {
     : `<div class="panel"><div class="empty">暂无符合显示条件的海报</div></div>`;
   const resultsHtml = `
     ${identBanner}
+    ${lowRatingBanner}
     ${cardsHtml ? `<div class="poster-grid">${cardsHtml}</div>` : emptyWallHtml}
   `;
 
@@ -1355,6 +1368,82 @@ async function dismissPendingQb(id) {
   renderCurrentView();
 }
 
+window._lowRatingCache = [];
+
+async function openLowRatingDrawer() {
+  const res = await api("/api/wall/low-rating");
+  const items = res.items || [];
+  window._lowRatingCache = items;
+  const rows = items.map((it) => {
+    const scoreTxt = it.douban_rating > 0 ? `豆瓣 ${Number(it.douban_rating).toFixed(1)}` : "低分";
+    const epTag = it.emby_ep_count > 0 ? `<span class="tag">Emby ${it.emby_ep_count} 集</span>` : "";
+    const pathHtml = it.cloud_path
+      ? `<div class="mono muted" style="font-size:11px;margin:4px 0 8px;word-break:break-all">${esc(it.cloud_path)}</div>`
+      : (!it.media_library_dir ? `<div class="muted" style="font-size:11px;margin:4px 0 8px">未配置媒体库目录</div>` : "");
+    const errHtml = it.last_error ? `<div class="tag tag-err" style="margin-bottom:8px">${esc(it.last_error)}</div>` : "";
+    return `
+      <div class="cand-card">
+        <div class="row" style="align-items:flex-start;gap:10px;flex-wrap:nowrap">
+          ${it.poster_url ? `<img src="${esc(it.poster_url)}" style="width:46px;height:69px;object-fit:cover;border-radius:6px;flex-shrink:0" />` : ""}
+          <div style="min-width:0;flex:1">
+            <div class="row" style="justify-content:space-between;gap:6px;margin-bottom:4px">
+              <strong>${esc(it.title)}</strong>
+              <span class="tag tag-err">${esc(scoreTxt)}</span>
+            </div>
+            <div class="row" style="gap:6px;margin-bottom:6px">
+              <span class="tag mono">tmdb=${it.tmdb_id}</span>
+              ${epTag}
+            </div>
+            ${pathHtml}
+            ${errHtml}
+            <div class="row" style="gap:6px">
+              <button class="btn btn-xs btn-danger" onclick="dropLowRatingItem(${it.id}, true)">弃剧并删盘</button>
+              <button class="btn btn-xs" onclick="dropLowRatingItem(${it.id}, false)">仅弃剧</button>
+              <button class="btn btn-xs" onclick="keepLowRatingItem(${it.id})">保留</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+  openDrawer("低分剧集", rows || `<div class="muted">暂无低分剧集</div>`);
+}
+
+async function dropLowRatingItem(alertId, deleteCloud) {
+  const it = (window._lowRatingCache || []).find((x) => x.id === alertId);
+  const title = it?.title || `#${alertId}`;
+  if (deleteCloud) {
+    const parts = [`确认弃剧《${title}》`];
+    if (it?.cloud_path) parts.push(`删除网盘目录：${it.cloud_path}`);
+    if (it?.delete_qb_default !== false) parts.push("同时删除 qB 对应追更任务");
+    if (!confirm(parts.join("\n"))) return;
+  } else {
+    if (!confirm(`确认取消《${title}》追更？`)) return;
+  }
+  const r = await api(`/api/wall/low-rating/${alertId}/drop`, {
+    method: "POST",
+    body: JSON.stringify({ delete_cloud: deleteCloud }),
+  });
+  if (!r.ok) {
+    toast((r.errors || []).join("；") || r.cloud_error || "清理未完全成功");
+  } else {
+    const bits = ["已弃剧"];
+    if (r.qb_deleted > 0) bits.push(`删 qB ${r.qb_deleted} 项`);
+    if (r.cloud_status === "deleted") bits.push("已删网盘目录");
+    else if (r.cloud_status === "already_absent") bits.push("网盘目录已不存在");
+    toast(bits.join(" · "));
+  }
+  await openLowRatingDrawer();
+  renderCurrentView();
+}
+
+async function keepLowRatingItem(alertId) {
+  await api(`/api/wall/low-rating/${alertId}/keep`, { method: "POST" });
+  toast("已保留");
+  await openLowRatingDrawer();
+  renderCurrentView();
+}
+
 let _activeInspectRaw = "";
 
 function openInspectCorrectDrawer() {
@@ -2227,6 +2316,34 @@ async function renderDownloaderView() {
         </div>
         <div class="panel-body"><div class="pill-group">${targetPills}</div></div>
       </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">低分剧清理</h3>
+          <div class="row" style="gap:8px">
+            ${switchHtml('id="cd2LrEnabled"', cd2Status?.low_rating_enabled !== false)}
+            <button class="btn btn-xs" onclick="scanLowRatingNow()">立即检测</button>
+            <button class="btn btn-xs btn-primary" onclick="saveCd2LowRatingSettings()">保存</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="cols-2">
+            <label class="field" style="margin:0">
+              <span class="field-lbl">媒体库目录</span>
+              <input id="cd2LrMediaDir" class="mono" value="${esc(cd2Status?.media_library_dir || "")}" placeholder="/115open/embymedia" />
+            </label>
+            <div class="row" style="gap:12px;align-items:flex-end">
+              <label class="field" style="margin:0;width:130px">
+                <span class="field-lbl">最低评分</span>
+                <input id="cd2LrMinScore" type="number" step="0.1" min="0" max="9.5" value="${cd2Status?.low_rating_min_score ?? ""}" placeholder="跟随热播榜" />
+              </label>
+              <label class="row" style="gap:6px;padding-bottom:8px">
+                <span>联动清理 qB 任务</span>
+                ${switchHtml('id="cd2LrDeleteQb"', cd2Status?.low_rating_delete_qb !== false)}
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="panel"><div class="table-wrap"><table><thead><tr><th>客户端</th><th>分类</th><th>任务名称</th><th>本地目录</th><th>秒传状态</th></tr></thead><tbody>${cd2Rows}</tbody></table></div></div>
     `;
   }
@@ -2747,6 +2864,34 @@ async function removeCd2CleanupTarget(clientName, category) {
   await api("/api/library/settings", { method: "PUT", body: JSON.stringify({ clouddrive2: { cleanup_targets: cur } }) });
   toast("已移除");
   renderDownloaderView();
+}
+
+async function saveCd2LowRatingSettings() {
+  const low_rating_enabled = !!document.getElementById("cd2LrEnabled")?.checked;
+  const media_library_dir = (document.getElementById("cd2LrMediaDir")?.value || "").trim();
+  const rawScore = (document.getElementById("cd2LrMinScore")?.value || "").trim();
+  const low_rating_min_score = rawScore ? Number(rawScore) : null;
+  const low_rating_delete_qb = !!document.getElementById("cd2LrDeleteQb")?.checked;
+  await api("/api/library/settings", {
+    method: "PUT",
+    body: JSON.stringify({
+      clouddrive2: {
+        low_rating_enabled,
+        media_library_dir,
+        low_rating_min_score,
+        low_rating_delete_qb,
+      },
+    }),
+  });
+  toast("已保存");
+  renderDownloaderView();
+}
+
+async function scanLowRatingNow() {
+  toast("检测中...");
+  const r = await api("/api/wall/low-rating/scan", { method: "POST" });
+  toast(r.count > 0 ? `发现 ${r.count} 部低分剧集` : "暂无低分剧集");
+  if (r.count > 0) await openLowRatingDrawer();
 }
 
 function openQbClientDrawer(name) {

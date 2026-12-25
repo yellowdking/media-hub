@@ -32,6 +32,7 @@ from app.db.connection import utc_now_iso
 from app.db.repositories import (
     DownloadsRepo,
     EmbyRepo,
+    LowRatingAlertsRepo,
     RssItemsRepo,
     SettingsRepo,
     SubscriptionsRepo,
@@ -359,6 +360,8 @@ class HotlistService:
         downloads_repo: DownloadsRepo,
         tmdb_resolver: TmdbResolver,
         wall_service: Any,
+        low_rating_alerts_repo: LowRatingAlertsRepo | None = None,
+        cd2_cleanup_service: Any = None,
         douban_client: DoubanClient | None = None,
         cn_platforms_client: CnPlatformsClient | None = None,
     ) -> None:
@@ -371,6 +374,8 @@ class HotlistService:
         self.downloads_repo = downloads_repo
         self.tmdb_resolver = tmdb_resolver
         self.wall_service = wall_service
+        self.low_rating_alerts_repo = low_rating_alerts_repo or LowRatingAlertsRepo(settings_repo.db)
+        self.cd2_cleanup_service = cd2_cleanup_service
         self._injected_douban = douban_client
         self._injected_cn_platforms = cn_platforms_client
         self._lock = threading.Lock()
@@ -969,6 +974,7 @@ class HotlistService:
                 return cand
 
             # 1. Fetch Douban collections (count >= 25 for 25-deep rating veto shield)
+            douban_snapshot: list[dict[str, Any]] = []
             for idx, cid in enumerate(cfg["lists"]):
                 if idx > 0 and self.request_delay > 0:
                     time.sleep(self.request_delay)
@@ -982,6 +988,14 @@ class HotlistService:
                     continue
                 fetched_count += len(items)
                 for it in items:
+                    douban_snapshot.append(
+                        {
+                            "douban_id": str(it.get("douban_id") or ""),
+                            "title": str(it.get("title") or ""),
+                            "rating": float(it.get("rating") or 0.0),
+                            "rating_count": int(it.get("rating_count") or 0),
+                        }
+                    )
                     ok_single, _ = evaluate_hotlist_item(
                         it, cfg, allow_variety=allow_variety, current_year=cur_year
                     )
@@ -1229,6 +1243,7 @@ class HotlistService:
                 "subscribed_count": len(subscribed_ids),
                 "items": summary_items[:MAX_STATE_ITEMS],
                 "resolved": resolved_cache,
+                "rating_checks": dict(state_prev.get("rating_checks") or {}),
             }
             self.settings_repo.set("hotlist_state", state_to_save)
 
@@ -1281,18 +1296,29 @@ class HotlistService:
                     logger.warning("热播榜同步后执行自动下载失败: %s", exc)
                     errors.append(f"自动下载: {exc}")
 
+            low_rating_res: dict[str, Any] = {"flagged": 0}
+            try:
+                low_rating_res = self._check_low_rating_locked(
+                    douban_snapshot=douban_snapshot,
+                    force=False,
+                )
+            except Exception as exc:
+                logger.warning("低分剧集检测失败: %s", exc)
+
             if errors:
                 self.last_error = "; ".join(errors)[:240]
-                state_to_save["last_error"] = self.last_error
-                self.settings_repo.set("hotlist_state", state_to_save)
+                cur_state = self.settings_repo.get("hotlist_state") or state_to_save
+                cur_state["last_error"] = self.last_error
+                self.settings_repo.set("hotlist_state", cur_state)
 
             logger.info(
-                "多源热播榜同步完成: 抓取 %d 条, 入选 %d 部, 新订 %d 部, 唤醒 %d 部, 补搜 %d 部",
+                "多源热播榜同步完成: 抓取 %d 条, 入选 %d 部, 新订 %d 部, 唤醒 %d 部, 补搜 %d 部, 低分预警 %d 部",
                 fetched_count,
                 post_gate_qualified,
                 len(subscribed_ids),
                 len(revived_ids),
                 rss_backfilled,
+                int(low_rating_res.get("flagged") or 0),
             )
             return {
                 "status": "ok" if not errors else "warn",
@@ -1302,6 +1328,7 @@ class HotlistService:
                 "subscribed_count": len(subscribed_ids),
                 "revived_count": len(revived_ids),
                 "rss_backfilled": rss_backfilled,
+                "low_rating_flagged": int(low_rating_res.get("flagged") or 0),
                 "auto_download": auto_dl_res,
                 "state": {
                     "last_synced_at": now_iso,
@@ -1312,3 +1339,212 @@ class HotlistService:
                     "items": summary_items[:MAX_STATE_ITEMS],
                 },
             }
+
+    def check_low_rating_subscriptions(
+        self,
+        douban_snapshot: list[dict[str, Any]] | None = None,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Scan active TV subscriptions for Douban ratings below threshold and queue pending alerts."""
+        with self._lock:
+            return self._check_low_rating_locked(douban_snapshot=douban_snapshot, force=force)
+
+    def _check_low_rating_locked(
+        self,
+        *,
+        douban_snapshot: list[dict[str, Any]] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        cd2_cfg = self.settings_repo.get("clouddrive2")
+        hl_cfg = self.get_config()
+        if not force and not bool(cd2_cfg.get("low_rating_enabled", True)):
+            return {"status": "disabled", "checked": 0, "flagged": 0}
+
+        raw_min = cd2_cfg.get("low_rating_min_score")
+        min_score = float(hl_cfg.get("min_rating", 6.5))
+        if raw_min is not None and str(raw_min).strip() != "":
+            try:
+                val = float(raw_min)
+                if val > 0:
+                    min_score = round(val, 1)
+            except (TypeError, ValueError):
+                pass
+        if min_score <= 0:
+            return {"status": "skipped_no_threshold", "checked": 0, "flagged": 0}
+
+        active_subs = [
+            s
+            for s in self.subs_repo.list(status="active")
+            if str(s.get("tmdb_kind") or "tv") == "tv"
+        ]
+        active_keys = {(int(s["tmdb_id"]), "tv") for s in active_subs}
+
+        existing_all = self.low_rating_alerts_repo.list(status="all")
+        existing_map: dict[tuple[int, str], dict[str, Any]] = {}
+        for row in existing_all:
+            key = (int(row["tmdb_id"]), str(row.get("tmdb_kind") or "tv"))
+            existing_map[key] = row
+            if row["status"] == "pending" and key not in active_keys:
+                sub_chk = self.subs_repo.get(key[0], key[1])
+                if sub_chk is None or sub_chk.get("status") == "ignored":
+                    self.low_rating_alerts_repo.delete_pending_by_tmdb(key[0], key[1])
+
+        if not active_subs:
+            return {"status": "ok", "checked": 0, "flagged": 0, "min_rating": min_score}
+
+        state_cur = self.settings_repo.get("hotlist_state") or {}
+        resolved_cache: dict[str, dict[str, Any]] = dict(state_cur.get("resolved") or {})
+        rating_checks: dict[str, dict[str, Any]] = dict(state_cur.get("rating_checks") or {})
+
+        tmdb_to_did: dict[int, str] = {}
+        for ck, cv in resolved_cache.items():
+            if str(ck).isdigit() and isinstance(cv, dict) and cv.get("tmdb_id"):
+                tmdb_to_did.setdefault(int(cv["tmdb_id"]), str(ck))
+
+        snap_by_did: dict[str, dict[str, Any]] = {}
+        snap_by_norm: dict[str, dict[str, Any]] = {}
+        for item in douban_snapshot or []:
+            did_s = str(item.get("douban_id") or "").strip()
+            r_val = float(item.get("rating") or 0.0)
+            if did_s and (did_s not in snap_by_did or r_val > float(snap_by_did[did_s].get("rating") or 0.0)):
+                snap_by_did[did_s] = item
+            title_s = str(item.get("title") or "").strip()
+            if title_s:
+                sp = split_season_from_title(title_s)
+                for cand_t in (title_s, sp["base_title"], sp["alt_base"]):
+                    nk = norm_title(cand_t or "")
+                    if nk and (nk not in snap_by_norm or r_val > float(snap_by_norm[nk].get("rating") or 0.0)):
+                        snap_by_norm[nk] = item
+
+        douban = self.get_douban_client()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = utc_now_iso()
+        max_http = 20 if force else 8
+        http_used = 0
+        checked = 0
+        flagged = 0
+
+        # Prioritize hotlist auto-subs and newest subscriptions
+        ordered_subs = sorted(
+            active_subs,
+            key=lambda s: (str(s.get("source") or "") == "auto_hotlist", int(s.get("id") or 0)),
+            reverse=True,
+        )
+
+        for sub in ordered_subs:
+            tid = int(sub["tmdb_id"])
+            key = (tid, "tv")
+            prev_alert = existing_map.get(key)
+            if prev_alert is not None and prev_alert["status"] in ("kept", "dropped"):
+                continue
+
+            cat_row = self.catalog_repo.get(tid, "tv")
+            title = str(sub.get("title") or (cat_row or {}).get("title") or "").strip()
+            if not title:
+                continue
+            year = (cat_row or {}).get("year")
+            chk_rec = rating_checks.get(str(tid)) or {}
+            did = (
+                tmdb_to_did.get(tid)
+                or str(chk_rec.get("douban_id") or "").strip()
+                or str((prev_alert or {}).get("douban_id") or "").strip()
+            )
+
+            rating = 0.0
+            rating_count = 0
+            found_source = ""
+
+            # Channel 1: zero-HTTP snapshot match from current Douban hotlist fetch
+            snap_hit = snap_by_did.get(did) if did else None
+            if snap_hit is None:
+                for cand_t in (title, (cat_row or {}).get("original_title") or ""):
+                    nk = norm_title(cand_t)
+                    if nk and nk in snap_by_norm:
+                        snap_hit = snap_by_norm[nk]
+                        break
+            if snap_hit is not None:
+                if not did and snap_hit.get("douban_id"):
+                    did = str(snap_hit["douban_id"])
+                rating = float(snap_hit.get("rating") or 0.0)
+                rating_count = int(snap_hit.get("rating_count") or 0)
+                found_source = "snapshot"
+
+            # Channel 2: throttled Douban detail / search lookup for unrated-at-sub shows
+            if rating <= 0.0 and http_used < max_http:
+                last_chk_dt = _parse_iso_dt(chk_rec.get("checked_at"))
+                in_cooldown = last_chk_dt is not None and (now_dt - last_chk_dt).total_seconds() < 86400
+                created_dt = _parse_iso_dt(sub.get("created_at"))
+                is_recent = created_dt is None or (now_dt - created_dt).days <= 180
+                eligible_poll = force or (
+                    not in_cooldown and (is_recent or str(sub.get("source") or "") == "auto_hotlist" or bool(did))
+                )
+                if eligible_poll:
+                    if http_used > 0 and self.request_delay > 0:
+                        time.sleep(self.request_delay)
+                    http_used += 1
+                    try:
+                        if did and hasattr(douban, "fetch_tv_detail"):
+                            det = douban.fetch_tv_detail(did)
+                            if det:
+                                rating = float(det.get("rating") or 0.0)
+                                rating_count = int(det.get("rating_count") or 0)
+                                found_source = "detail"
+                        elif hasattr(douban, "search_tv_rating"):
+                            hit = douban.search_tv_rating(title, year=year)
+                            if hit:
+                                did = str(hit.get("douban_id") or did)
+                                rating = float(hit.get("rating") or 0.0)
+                                rating_count = int(hit.get("rating_count") or 0)
+                                found_source = "search"
+                    except Exception as exc:
+                        logger.debug("查询豆瓣评分失败 (%s / tmdb=%s): %s", title, tid, exc)
+                    rating_checks[str(tid)] = {
+                        "checked_at": now_iso,
+                        "douban_id": did,
+                        "rating": round(rating, 1),
+                    }
+
+            if found_source:
+                checked += 1
+
+            if rating > 0.0 and rating < min_score:
+                emby_path = ""
+                cloud_path = ""
+                if self.cd2_cleanup_service is not None:
+                    _, emby_path, cloud_path = self.cd2_cleanup_service.resolve_media_cloud_path(tid, tmdb_kind="tv")
+                self.low_rating_alerts_repo.upsert_pending(
+                    {
+                        "tmdb_id": tid,
+                        "tmdb_kind": "tv",
+                        "title": title,
+                        "douban_id": did,
+                        "douban_rating": rating,
+                        "douban_rating_count": rating_count,
+                        "min_rating": min_score,
+                        "emby_path": emby_path,
+                        "cloud_path": cloud_path,
+                    }
+                )
+                flagged += 1
+            elif rating >= min_score and prev_alert is not None and prev_alert["status"] == "pending":
+                self.low_rating_alerts_repo.delete_pending_by_tmdb(tid, "tv")
+
+        if len(rating_checks) > MAX_RESOLVED_CACHE_ENTRIES:
+            ordered_rc = sorted(
+                rating_checks.keys(),
+                key=lambda k: str((rating_checks.get(k) or {}).get("checked_at") or ""),
+                reverse=True,
+            )[:MAX_RESOLVED_CACHE_ENTRIES]
+            rating_checks = {k: rating_checks[k] for k in ordered_rc}
+
+        state_cur["rating_checks"] = rating_checks
+        self.settings_repo.set("hotlist_state", state_cur)
+
+        return {
+            "status": "ok",
+            "checked": checked,
+            "http_queries": http_used,
+            "flagged": flagged,
+            "min_rating": min_score,
+        }

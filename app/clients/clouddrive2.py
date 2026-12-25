@@ -195,6 +195,30 @@ class CloudDrive2Client:
             return None
         return parse_cloud_file(msgs[0])
 
+    def delete_file(self, cloud_path: str) -> tuple[bool, str]:
+        """Move a cloud file or directory to recycle bin via CloudDrive2 DeleteFile RPC."""
+        norm_path = "/" + (cloud_path or "").replace("\\", "/").strip("/")
+        if norm_path == "/":
+            raise CloudDrive2Error("禁止删除网盘根目录")
+        try:
+            msgs = self._call("DeleteFile", _encode_str(1, norm_path))
+        except CloudDrive2Error as exc:
+            if exc.grpc_status == 5:
+                return True, "目标已不存在"
+            raise
+        if not msgs:
+            return True, "已删除"
+        success = True
+        err_msg = ""
+        for fno, wire, val in _decode_proto_fields(msgs[0]):
+            if fno == 1 and wire == "varint":
+                success = bool(val)
+            elif fno == 2 and wire == "bytes":
+                err_msg = val.decode("utf-8", errors="replace").strip()
+        if success:
+            return True, err_msg or "已删除"
+        return False, err_msg or "删除失败"
+
     def list_sub_files(self, cloud_dir: str, *, force_refresh: bool = False) -> list[dict[str, Any]]:
         payload = _encode_str(1, cloud_dir)
         if force_refresh:

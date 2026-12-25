@@ -16,6 +16,7 @@ from app.db.repositories import (
     EmbyRepo,
     FeedsRepo,
     GapIgnoresRepo,
+    LowRatingAlertsRepo,
     PendingIdentRepo,
     QbRepo,
     RenamerRepo,
@@ -67,6 +68,8 @@ class MediaWallService:
         tmdb_resolver: TmdbResolver,
         icons_dir: Path,
         gap_ignores_repo: GapIgnoresRepo | None = None,
+        low_rating_alerts_repo: LowRatingAlertsRepo | None = None,
+        cd2_cleanup_service: Any = None,
     ) -> None:
         self.settings_repo = settings_repo
         self.feeds_repo = feeds_repo
@@ -83,6 +86,8 @@ class MediaWallService:
         self.tmdb_resolver = tmdb_resolver
         self.icons_dir = icons_dir
         self.gap_ignores_repo = gap_ignores_repo or GapIgnoresRepo(settings_repo.db)
+        self.low_rating_alerts_repo = low_rating_alerts_repo or LowRatingAlertsRepo(settings_repo.db)
+        self.cd2_cleanup_service = cd2_cleanup_service
 
         self.planner = AutoDownloadPlanner(
             settings_repo=settings_repo,
@@ -677,6 +682,7 @@ class MediaWallService:
             if r.get("category") != "short_drama" and (category == "all" or (r.get("category") or "tv") == category)
         ]
         mode_cfg = self.settings_repo.get("mode")
+        low_rating_alerts = self.list_low_rating_alerts()
         return {
             "mode": mode_cfg,
             "has_tmdb_key": self.tmdb_resolver.get_tmdb_client() is not None,
@@ -684,8 +690,136 @@ class MediaWallService:
             "pending_ident_count": len(filtered_qb) + len(filtered_rss),
             "pending_qb": filtered_qb,
             "pending_rss": filtered_rss[:50],
+            "low_rating_count": len(low_rating_alerts),
+            "low_rating_alerts": low_rating_alerts,
             "cards": cards[:240],
         }
+
+    def list_low_rating_alerts(self) -> list[dict[str, Any]]:
+        """Return pending low-rating alerts enriched with Emby/CD2 paths and delete defaults."""
+        rows = self.low_rating_alerts_repo.list(status="pending")
+        if not rows:
+            return []
+        cd2_cfg = self.settings_repo.get("clouddrive2")
+        media_library_dir = str(cd2_cfg.get("media_library_dir") or "").strip()
+        delete_qb_default = bool(cd2_cfg.get("low_rating_delete_qb", True))
+        emby_by_tmdb = {
+            int(r["tmdb_id"]): r
+            for r in self.emby_repo.list_series()
+            if r.get("tmdb_id") is not None
+        }
+        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            tid = int(row["tmdb_id"])
+            tkind = str(row.get("tmdb_kind") or "tv")
+            sub = self.subs_repo.get(tid, tkind)
+            if sub is not None and sub.get("status") == "ignored":
+                continue
+            emby_row = emby_by_tmdb.get(tid)
+            cat_row = cat_map.get((tid, tkind))
+            emby_path = str((emby_row or {}).get("path") or row.get("emby_path") or "")
+            cloud_path = str(row.get("cloud_path") or "")
+            if self.cd2_cleanup_service is not None:
+                _, live_emby, live_cloud = self.cd2_cleanup_service.resolve_media_cloud_path(
+                    tid,
+                    tmdb_kind=tkind,
+                    emby_path=emby_path,
+                )
+                if live_emby:
+                    emby_path = live_emby
+                if live_cloud:
+                    cloud_path = live_cloud
+            poster_path = (cat_row or {}).get("poster_path") or (sub or {}).get("poster_path") or ""
+            emby_sid = (emby_row or {}).get("emby_series_id") or ""
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "tmdb_id": tid,
+                    "tmdb_kind": tkind,
+                    "title": str(row.get("title") or (cat_row or {}).get("title") or f"TMDB {tid}"),
+                    "douban_id": str(row.get("douban_id") or ""),
+                    "douban_rating": float(row.get("douban_rating") or 0.0),
+                    "douban_rating_count": int(row.get("douban_rating_count") or 0),
+                    "min_rating": float(row.get("min_rating") or 6.5),
+                    "emby_path": emby_path,
+                    "cloud_path": cloud_path,
+                    "emby_ep_count": int((emby_row or {}).get("episode_count") or 0),
+                    "media_library_dir": media_library_dir,
+                    "delete_qb_default": delete_qb_default,
+                    "poster_url": self._poster_url(poster_path=poster_path, emby_series_id=emby_sid),
+                    "last_error": str(row.get("last_error") or ""),
+                    "updated_at": str(row.get("updated_at") or ""),
+                }
+            )
+        return out
+
+    def drop_low_rating_alert(
+        self,
+        alert_id: int,
+        *,
+        delete_cloud: bool = True,
+        delete_qb: bool | None = None,
+    ) -> dict[str, Any]:
+        """Confirm dropping a low-rating show: cancel chase, optionally delete qB tasks and CD2 dir."""
+        alert = self.low_rating_alerts_repo.get(alert_id)
+        if alert is None:
+            raise ValueError("低分预警记录不存在")
+        tid = int(alert["tmdb_id"])
+        tkind = str(alert.get("tmdb_kind") or "tv")
+
+        if self.cd2_cleanup_service is not None:
+            res = self.cd2_cleanup_service.delete_low_rating_media(
+                tid,
+                tkind,
+                delete_cloud=delete_cloud,
+                delete_qb=delete_qb,
+                subs_repo=self.subs_repo,
+                pending_ident_repo=self.pending_ident_repo,
+                catalog_repo=self.catalog_repo,
+                cloud_path_override=str(alert.get("cloud_path") or ""),
+                emby_path_override=str(alert.get("emby_path") or ""),
+            )
+        else:
+            self.unsubscribe_media(tid, tkind, ignore=True)
+            res = {
+                "ok": True,
+                "tmdb_id": tid,
+                "tmdb_kind": tkind,
+                "subscription_ignored": True,
+                "qb_deleted": 0,
+                "qb_errors": [],
+                "cloud_status": "skipped",
+                "cloud_path": str(alert.get("cloud_path") or ""),
+                "cloud_error": "",
+                "errors": [],
+            }
+
+        final_cloud = str(res.get("cloud_path") or alert.get("cloud_path") or "")
+        if res.get("ok"):
+            updated = self.low_rating_alerts_repo.mark_status(
+                alert_id,
+                "dropped",
+                cloud_path=final_cloud,
+                last_error="",
+            )
+        else:
+            updated = self.low_rating_alerts_repo.mark_status(
+                alert_id,
+                "pending",
+                cloud_path=final_cloud,
+                last_error="; ".join(res.get("errors") or []),
+            )
+        return {"alert": updated, **res}
+
+    def keep_low_rating_alert(self, alert_id: int) -> dict[str, Any]:
+        """Mark a low-rating alert as kept so the user is never prompted for it again."""
+        alert = self.low_rating_alerts_repo.get(alert_id)
+        if alert is None:
+            raise ValueError("低分预警记录不存在")
+        updated = self.low_rating_alerts_repo.mark_status(alert_id, "kept", last_error="")
+        return {"ok": True, "alert": updated}
 
     def build_following_wall(
         self,

@@ -341,6 +341,17 @@ class DoubanClient:
             ca = clean_douban_alias(str(a or ""))
             if ca and ca not in aka_clean:
                 aka_clean.append(ca)
+        rating_obj = data.get("rating") if isinstance(data.get("rating"), dict) else {}
+        try:
+            rating_val = float(rating_obj.get("value") or 0.0)
+        except (TypeError, ValueError):
+            rating_val = 0.0
+        try:
+            rating_cnt = int(rating_obj.get("count") or 0)
+        except (TypeError, ValueError):
+            rating_cnt = 0
+        if rating_val <= 0 or rating_cnt <= 0:
+            rating_val = 0.0
         return {
             "douban_id": did,
             "title": str(data.get("title") or "").strip(),
@@ -348,4 +359,74 @@ class DoubanClient:
             "aka": aka_clean,
             "year": year,
             "countries_iso": countries_iso,
+            "rating": round(rating_val, 1) if rating_val > 0 else 0.0,
+            "rating_count": rating_cnt,
         }
+
+    def search_tv_rating(self, title: str, *, year: int | None = None) -> dict[str, Any] | None:
+        """Search Douban mobile weixin endpoint for an exact TV title match and return its current rating."""
+        q = (title or "").strip()
+        if not q:
+            return None
+        data = self._get_json("/search/weixin", params={"q": q, "type": "tv"})
+        items = (data or {}).get("items") or []
+        if not isinstance(items, list):
+            return None
+
+        def _norm_basic(s: str) -> str:
+            return re.sub(r"[\s·：:、，！？\-—_()（）\[\]【】《》“”'\"]+", "", (s or "").lower())
+
+        q_sp = split_season_from_title(q)
+        q_norms = {n for n in (_norm_basic(q), _norm_basic(q_sp["base_title"]), _norm_basic(q_sp["alt_base"])) if n}
+        if not q_norms:
+            return None
+
+        best: tuple[int, dict[str, Any]] | None = None
+        for row in items[:10]:
+            if not isinstance(row, dict) or row.get("layout") != "subject":
+                continue
+            target_type = str(row.get("target_type") or "").strip().lower()
+            if target_type and target_type != "tv":
+                continue
+            tgt = row.get("target") if isinstance(row.get("target"), dict) else {}
+            did = str(tgt.get("id") or "").strip()
+            t_title = str(tgt.get("title") or "").strip()
+            if not did or not t_title:
+                continue
+            t_sp = split_season_from_title(t_title)
+            t_norms = {n for n in (_norm_basic(t_title), _norm_basic(t_sp["base_title"]), _norm_basic(t_sp["alt_base"])) if n}
+            if not (q_norms & t_norms):
+                continue
+
+            raw_yr = str(tgt.get("year") or "").strip()
+            cand_yr: int | None = int(raw_yr[:4]) if raw_yr[:4].isdigit() else None
+            if cand_yr is None:
+                m_yr = _YEAR_RE.search(str(tgt.get("card_subtitle") or ""))
+                if m_yr:
+                    cand_yr = int(m_yr.group(1))
+            if year is not None and cand_yr is not None and abs(cand_yr - int(year)) > 1:
+                continue
+
+            r_obj = tgt.get("rating") if isinstance(tgt.get("rating"), dict) else {}
+            try:
+                r_val = float(r_obj.get("value") or 0.0)
+            except (TypeError, ValueError):
+                r_val = 0.0
+            try:
+                r_cnt = int(r_obj.get("count") or 0)
+            except (TypeError, ValueError):
+                r_cnt = 0
+            if r_val <= 0 or r_cnt <= 0:
+                r_val = 0.0
+
+            score = (10 if _norm_basic(t_title) == _norm_basic(q) else 5) + (3 if (year and cand_yr == int(year)) else 0)
+            cand = {
+                "douban_id": did,
+                "title": t_title,
+                "year": cand_yr,
+                "rating": round(r_val, 1) if r_val > 0 else 0.0,
+                "rating_count": r_cnt,
+            }
+            if best is None or score > best[0]:
+                best = (score, cand)
+        return best[1] if best else None
