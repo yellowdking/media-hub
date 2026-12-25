@@ -244,7 +244,13 @@ class MediaWallService:
             return f"/api/wall/poster/emby/{quote(emby_series_id)}"
         return ""
 
-    def _collect_media_groups(self) -> tuple[dict[tuple[int, str], dict[str, Any]], list[dict[str, Any]]]:
+    def _collect_media_groups(
+        self,
+        *,
+        cat_map: dict[tuple[int, str], dict[str, Any]] | None = None,
+        emby_by_tmdb: dict[int, dict[str, Any]] | None = None,
+        chase_policy: dict[str, Any] | None = None,
+    ) -> tuple[dict[tuple[int, str], dict[str, Any]], list[dict[str, Any]]]:
         """Group cached RSS items by resolved (tmdb_id, tmdb_kind), returning unrecognized groups separately."""
         self.tmdb_resolver.ensure_loaded()
         all_enabled = self.feeds_repo.list(enabled_only=True)
@@ -265,9 +271,13 @@ class MediaWallService:
             if backfill_only_ids
             else set()
         )
-        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
-        emby_rows = self.emby_repo.list_series()
-        emby_by_tmdb = {int(r["tmdb_id"]): r for r in emby_rows if r.get("tmdb_id") is not None}
+        if cat_map is None:
+            cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        if emby_by_tmdb is None:
+            emby_rows = self.emby_repo.list_series()
+            emby_by_tmdb = {int(r["tmdb_id"]): r for r in emby_rows if r.get("tmdb_id") is not None}
+        if chase_policy is None:
+            chase_policy = self.settings_repo.get("chase_policy")
 
         grouped: dict[tuple[int, str], dict[str, Any]] = {}
         unrecognized: dict[str, dict[str, Any]] = {}
@@ -303,7 +313,6 @@ class MediaWallService:
             if tid is None:
                 est_cat = parsed.media_type if parsed.media_type != "unknown" else "tv"
                 sp_unrec = build_spec_profile(parsed, est_cat)
-                chase_policy = self.settings_repo.get("chase_policy")
                 if not is_item_eligible_untracked(est_cat, parsed, sp_unrec, chase_policy=chase_policy):
                     continue
                 title_guess = parsed.title_cn or parsed.title_en or parsed.main_title or row["raw_title"]
@@ -402,13 +411,16 @@ class MediaWallService:
         grp: dict[str, Any] | None,
         emby_eps_map: dict[tuple[int, int], Any],
         offset_rules: list[dict[str, Any]],
+        *,
+        cat_row: dict[str, Any] | None = None,
     ) -> bool:
         """Detect if RSS carries a newer season/episode beyond what Emby currently holds."""
         if not grp or not emby_eps_map:
             return False
         max_emby_s = max(s for s, _ in emby_eps_map)
         max_emby_se = max(emby_eps_map)
-        cat_row = self.catalog_repo.get(tid, "tv")
+        if cat_row is None:
+            cat_row = self.catalog_repo.get(tid, "tv")
         known_max_s = int((cat_row or {}).get("number_of_seasons") or 0)
         cat_status = str((cat_row or {}).get("status") or "")
         is_ended_cat = bool((cat_row or {}).get("is_ended")) or cat_status in ("Ended", "Canceled")
@@ -448,15 +460,23 @@ class MediaWallService:
         *,
         refresh_tmdb: bool = False,
         grouped: dict[tuple[int, str], dict[str, Any]] | None = None,
+        cat_map: dict[tuple[int, str], dict[str, Any]] | None = None,
+        emby_by_tmdb: dict[int, dict[str, Any]] | None = None,
+        emby_eps_by_tmdb: dict[int, dict[tuple[int, int], dict[str, Any]]] | None = None,
+        offset_rules: list[dict[str, Any]] | None = None,
     ) -> dict[str, int]:
         """Transition active <-> completed; auto-revive completed shows when a new season/episode appears."""
         subs = [s for s in self.subs_repo.list() if s["status"] in ("active", "completed")]
         if not subs:
             return {"to_completed": 0, "to_active": 0}
-        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
-        emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
-        _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
-        offset_rules = self.renamer_repo.list_rules(enabled_only=True)
+        if cat_map is None:
+            cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        if emby_by_tmdb is None:
+            emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
+        if emby_eps_by_tmdb is None:
+            _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
+        if offset_rules is None:
+            offset_rules = self.renamer_repo.list_rules(enabled_only=True)
 
         if refresh_tmdb:
             tmdb = self.tmdb_resolver.get_tmdb_client()
@@ -501,6 +521,7 @@ class MediaWallService:
                 grouped.get((tid, tk)),
                 emby_eps_by_tmdb.get(tid, {}),
                 offset_rules,
+                cat_row=cr,
             ):
                 ended = False
             else:
@@ -517,16 +538,34 @@ class MediaWallService:
 
         return {"to_completed": to_completed, "to_active": to_active}
 
-    def sync_auto_subscriptions(self, grouped: dict[tuple[int, str], dict[str, Any]] | None = None) -> int:
+    def sync_auto_subscriptions(
+        self,
+        grouped: dict[tuple[int, str], dict[str, Any]] | None = None,
+        *,
+        cat_map: dict[tuple[int, str], dict[str, Any]] | None = None,
+        emby_by_tmdb: dict[int, dict[str, Any]] | None = None,
+        emby_eps_by_tmdb: dict[int, dict[tuple[int, int], dict[str, Any]]] | None = None,
+        offset_rules: list[dict[str, Any]] | None = None,
+        chase_policy: dict[str, Any] | None = None,
+    ) -> int:
         """Auto-enroll in-Emby shows, Ep1 2160p HDR TV/donghua, and CR anime into Following."""
+        if cat_map is None:
+            cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        if emby_by_tmdb is None:
+            emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
+        if chase_policy is None:
+            chase_policy = self.settings_repo.get("chase_policy")
         if grouped is None:
-            grouped, _ = self._collect_media_groups()
+            grouped, _ = self._collect_media_groups(
+                cat_map=cat_map,
+                emby_by_tmdb=emby_by_tmdb,
+                chase_policy=chase_policy,
+            )
         subs = {(int(s["tmdb_id"]), s["tmdb_kind"]): s for s in self.subs_repo.list()}
-        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
-        emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
-        _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
-        offset_rules = self.renamer_repo.list_rules(enabled_only=True)
-        chase_policy = self.settings_repo.get("chase_policy")
+        if emby_eps_by_tmdb is None:
+            _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
+        if offset_rules is None:
+            offset_rules = self.renamer_repo.list_rules(enabled_only=True)
 
         added = 0
         for key, grp in grouped.items():
@@ -547,7 +586,7 @@ class MediaWallService:
             emby_row = emby_by_tmdb.get(tid)
             if tkind == "movie":
                 ended = bool(emby_row) or self.downloads_repo.has_download_for_tmdb(tid, "movie")
-            elif self._has_unseen_new_season_or_ep(tid, grp, emby_eps_by_tmdb.get(tid, {}), offset_rules):
+            elif self._has_unseen_new_season_or_ep(tid, grp, emby_eps_by_tmdb.get(tid, {}), offset_rules, cat_row=cat_row):
                 ended = False
             else:
                 tmdb_st = str((cat_row or {}).get("status") or "").lower()
@@ -588,9 +627,32 @@ class MediaWallService:
     ) -> dict[str, Any]:
         """Home poster wall: strictly shows unsubscribed, non-Emby candidates meeting spec visibility."""
         self.get_qb_inventory(force_refresh=refresh_qb)
-        grouped, unrec_groups = self._collect_media_groups()
-        self.sync_auto_subscriptions(grouped)
-        self.sync_subscription_completion_states(refresh_tmdb=False, grouped=grouped)
+        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
+        _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
+        offset_rules = self.renamer_repo.list_rules(enabled_only=True)
+        chase_policy = self.settings_repo.get("chase_policy")
+        grouped, unrec_groups = self._collect_media_groups(
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            chase_policy=chase_policy,
+        )
+        self.sync_auto_subscriptions(
+            grouped,
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            emby_eps_by_tmdb=emby_eps_by_tmdb,
+            offset_rules=offset_rules,
+            chase_policy=chase_policy,
+        )
+        self.sync_subscription_completion_states(
+            refresh_tmdb=False,
+            grouped=grouped,
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            emby_eps_by_tmdb=emby_eps_by_tmdb,
+            offset_rules=offset_rules,
+        )
         subs = {(int(s["tmdb_id"]), s["tmdb_kind"]): s for s in self.subs_repo.list()}
         chase_targets = list_chase_targets(self.settings_repo)
 
@@ -609,7 +671,6 @@ class MediaWallService:
             qb_info = self.planner._qb_show_status.get(key)
 
             if not qb_info and not search_low:
-                chase_policy = self.settings_repo.get("chase_policy")
                 if not any(is_item_eligible_untracked(cat, p, sp, chase_policy=chase_policy) for _, p, sp in grp["items"]):
                     continue
 
@@ -831,13 +892,33 @@ class MediaWallService:
     ) -> dict[str, Any]:
         """Dedicated following wall separated by active vs completed (with ongoing wash upgrade counts)."""
         self.get_qb_inventory(force_refresh=refresh_qb)
-        grouped, _ = self._collect_media_groups()
-        self.sync_auto_subscriptions(grouped)
-        self.sync_subscription_completion_states(refresh_tmdb=False, grouped=grouped)
-        subs = [s for s in self.subs_repo.list() if s["status"] in ("active", "completed")]
         cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
         emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
         _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
+        offset_rules = self.renamer_repo.list_rules(enabled_only=True)
+        chase_policy = self.settings_repo.get("chase_policy")
+        grouped, _ = self._collect_media_groups(
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            chase_policy=chase_policy,
+        )
+        self.sync_auto_subscriptions(
+            grouped,
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            emby_eps_by_tmdb=emby_eps_by_tmdb,
+            offset_rules=offset_rules,
+            chase_policy=chase_policy,
+        )
+        self.sync_subscription_completion_states(
+            refresh_tmdb=False,
+            grouped=grouped,
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            emby_eps_by_tmdb=emby_eps_by_tmdb,
+            offset_rules=offset_rules,
+        )
+        subs = [s for s in self.subs_repo.list() if s["status"] in ("active", "completed")]
         show_ig, season_ig, ep_ig = self._build_ignores_index()
         upg_counts = self.downloads_repo.count_upgrades_by_tmdb()
 

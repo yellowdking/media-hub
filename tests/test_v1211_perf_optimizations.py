@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from app.db.connection import Database
-from app.db.repositories import EmbyRepo
+from app.db.repositories import EmbyRepo, SettingsRepo
 from app.domain.parser import parse_torrent_title
 from app.domain.spec import map_episode_with_offset_rules, matches_offset_pattern
 
@@ -130,3 +130,20 @@ def test_emby_episodes_map_cache_isolation_and_invalidation(tmp_path: Path) -> N
     by_sid4, by_tmdb4 = repo.get_all_episodes_map()
     assert by_sid4 == {}
     assert by_tmdb4 == {}
+
+
+def test_settings_repo_cache_isolation_and_updates(tmp_path: Path) -> None:
+    db = Database(tmp_path / "hub.db")
+    sr = SettingsRepo(db)
+
+    sr.set("custom_cfg", {"nested": ["a"], "flag": True})
+    v1 = sr.get("custom_cfg")
+    v1["nested"].append("mutated")
+    v1["flag"] = False
+
+    v2 = sr.get("custom_cfg")
+    assert v2 == {"nested": ["a"], "flag": True}
+
+    sr.patch("custom_cfg", {"flag": False})
+    assert sr.get("custom_cfg") == {"nested": ["a"], "flag": False}
+

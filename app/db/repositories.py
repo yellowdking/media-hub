@@ -25,24 +25,36 @@ class SettingsRepo:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._lock = threading.Lock()
+        self._json_cache: dict[str, str | None] = {}
 
     def get(self, key: str, default: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self.db.transaction() as conn:
-            row = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
-        if row is None:
+        with self._lock:
+            hit = key in self._json_cache
+            raw = self._json_cache.get(key)
+        if not hit:
+            with self.db.transaction() as conn:
+                row = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+            raw = str(row["value_json"]) if row is not None else None
+            with self._lock:
+                self._json_cache[key] = raw
+        if raw is None:
             return dict(default or {})
-        return json.loads(row["value_json"])
+        return json.loads(raw)
 
     def set(self, key: str, value: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
+        serialized = json.dumps(value, ensure_ascii=False)
         with self.db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
                 """,
-                (key, json.dumps(value, ensure_ascii=False), now),
+                (key, serialized, now),
             )
+        with self._lock:
+            self._json_cache[key] = serialized
         return value
 
     def patch(self, key: str, updates: dict[str, Any]) -> dict[str, Any]:
