@@ -926,8 +926,6 @@ class Cd2CleanupService:
                                     del_ok, del_msg = False, f"CD2 删除失败: {exc}"
                                 if del_ok:
                                     cloud_status = "already_absent" if "不存在" in str(del_msg or "") else "deleted"
-                                    if emby_sid and self.emby_repo is not None:
-                                        self.emby_repo.delete_series(emby_sid)
                                 else:
                                     cloud_status = "error"
                                     cloud_error = str(del_msg or "CD2 删除失败")

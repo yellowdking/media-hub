@@ -354,10 +354,10 @@ def test_low_rating_api_settings_and_drop_cleanup_flow(tmp_path: Path, monkeypat
         assert cd2_deleted_paths == ["/115open/embymedia/cnshow/D-帝心难藏 (2026) [tmdb=346567]"]
         assert deleted_qb_hashes == [("hash_low_1", True), ("hash_low_2", True)]
 
-        # Verify persistent DB state
+        # Verify persistent DB state (Emby mirror stays intact for CMS/emby_sync)
         sub_after = c.subs_repo.get(346567, "tv")
         assert sub_after is not None and sub_after["status"] == "ignored"
         dl_after = c.downloads_repo.get(int(dl["id"]))
         assert dl_after is not None and dl_after["cleanup_status"] == "cleaned"
-        assert c.emby_repo.list_series() == []
+        assert len(c.emby_repo.list_series()) == 1
         assert client.get("/api/wall").json()["low_rating_count"] == 0
