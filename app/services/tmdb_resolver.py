@@ -253,20 +253,22 @@ class TmdbResolver:
     ) -> dict[str, Any] | None:
         if len(rows) == 1:
             row = rows[0]
-            if (
-                year
-                and row.get("year")
-                and abs(int(row["year"]) - year) >= 3
-                and season == 1
-                and max_ep < 25
-            ):
-                return None
+            if year and row.get("year"):
+                row_yr = int(row["year"])
+                if year <= row_yr - 2:
+                    return None
+                if (year - row_yr) >= 3 and season == 1 and max_ep < 25:
+                    return None
             return row
         if year:
             exact_yr = [r for r in rows if r.get("year") and abs(int(r["year"]) - year) <= 1]
             if len(exact_yr) == 1:
                 return exact_yr[0]
-            near_yr = [r for r in rows if r.get("year") and abs(int(r["year"]) - year) <= 2]
+            near_yr = [
+                r
+                for r in rows
+                if r.get("year") and int(r["year"]) <= year + 1 and (year - int(r["year"])) <= 2
+            ]
             if len(near_yr) == 1:
                 return near_yr[0]
             if season >= 2:
@@ -315,6 +317,30 @@ class TmdbResolver:
         season = int(parsed.season or 1)
         is_movie = parsed.media_type == "movie"
         tmdb_kind = "movie" if is_movie else "tv"
+        has_tv_signals = bool(
+            parsed.season is not None
+            or parsed.episodes
+            or parsed.is_complete_pack
+            or parsed.media_type in ("tv", "anime", "donghua", "variety")
+        )
+        has_movie_signal = bool(is_movie and parsed.season is None and not parsed.episodes and not parsed.is_complete_pack)
+
+        def _kind_incompatible(mk: str, *, is_manual: bool = False) -> bool:
+            if mk == "movie" and has_tv_signals:
+                return True
+            if mk == "tv" and has_movie_signal and not is_manual:
+                return True
+            return False
+
+        def _season_count_conflicts(cat_row: dict[str, Any] | None) -> bool:
+            if not cat_row or season < 2 or parsed.year is not None:
+                return False
+            if cat_row.get("tmdb_kind") != "tv":
+                return False
+            if (cat_row.get("category") or "") in ("anime", "donghua", "variety"):
+                return False
+            n_seasons = int(cat_row.get("number_of_seasons") or 0)
+            return n_seasons >= 1 and season > n_seasons
 
         with self._lock:
             # 1. Learned mappings (year-qualified key first with ±2 year tolerance, then bare normalized title)
@@ -326,17 +352,20 @@ class TmdbResolver:
                         if mp and mp.get("tmdb_id"):
                             tid = int(mp["tmdb_id"])
                             mk = mp.get("tmdb_kind") or tmdb_kind
+                            is_manual = mp.get("source") == "manual"
+                            if _kind_incompatible(mk, is_manual=is_manual):
+                                continue
                             cat_row = self._catalog.get((tid, mk))
                             if (
                                 dy != 0
-                                and mp.get("source") != "manual"
+                                and not is_manual
                                 and nq != norm_en
                                 and self._latin_title_conflicts(norm_en, cat_row)
                             ):
                                 continue
                             eff_cat = (
                                 mp["category"]
-                                if mp.get("source") == "manual" and mp.get("category")
+                                if is_manual and mp.get("category")
                                 else (cat_row or {}).get("category") or mp.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv")
                             )
                             return {
@@ -356,13 +385,18 @@ class TmdbResolver:
                 if mp and mp.get("tmdb_id"):
                     tid = int(mp["tmdb_id"])
                     mk = mp.get("tmdb_kind") or tmdb_kind
+                    is_manual = mp.get("source") == "manual"
+                    if _kind_incompatible(mk, is_manual=is_manual):
+                        continue
                     cat_row = self._catalog.get((tid, mk))
                     cat_year = (cat_row or {}).get("year")
                     if (
-                        mp.get("source") != "manual"
+                        not is_manual
                         and nq != norm_en
                         and self._latin_title_conflicts(norm_en, cat_row)
                     ):
+                        continue
+                    if not is_manual and _season_count_conflicts(cat_row):
                         continue
                     if (
                         parsed.year
@@ -372,7 +406,7 @@ class TmdbResolver:
                             mk == "movie"
                             or is_movie
                             or (
-                                not (mp.get("source") == "manual" and int(cat_year) <= int(parsed.year))
+                                not (is_manual and int(cat_year) <= int(parsed.year))
                                 and not (season >= 2 and int(cat_year) <= int(parsed.year))
                                 and not (season == 1 and max_ep >= 25 and int(cat_year) <= int(parsed.year))
                             )
@@ -381,7 +415,7 @@ class TmdbResolver:
                         continue
                     eff_cat = (
                         mp["category"]
-                        if mp.get("source") == "manual" and mp.get("category")
+                        if is_manual and mp.get("category")
                         else (cat_row or {}).get("category") or mp.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv")
                     )
                     return {
@@ -400,6 +434,12 @@ class TmdbResolver:
             for nq in norm_all:
                 hits = self._catalog_by_norm.get(nq) or []
                 if hits:
+                    hits = [
+                        h
+                        for h in hits
+                        if not _kind_incompatible(str(h.get("tmdb_kind") or "tv"))
+                        and not _season_count_conflicts(h)
+                    ]
                     if nq != norm_en and norm_en:
                         hits = [h for h in hits if not self._latin_title_conflicts(norm_en, h)]
                     picked = self._pick_by_year(hits, parsed.year, season=season, max_ep=max_ep)
@@ -416,34 +456,40 @@ class TmdbResolver:
                             "candidates": [],
                         }
 
-            # 3. Emby library snapshot
-            for nq in norm_all:
-                rows = [r for r in (self._emby_by_norm.get(nq) or []) if r.get("tmdb_id") is not None]
-                if rows:
-                    if nq != norm_en and norm_en:
+            # 3. Emby library snapshot (TV series only)
+            if not has_movie_signal:
+                for nq in norm_all:
+                    rows = [r for r in (self._emby_by_norm.get(nq) or []) if r.get("tmdb_id") is not None]
+                    if rows:
                         rows = [
                             r
                             for r in rows
-                            if not self._latin_title_conflicts(
-                                norm_en,
-                                self._catalog.get((int(r["tmdb_id"]), tmdb_kind)) or r,
-                            )
+                            if not _season_count_conflicts(self._catalog.get((int(r["tmdb_id"]), "tv")))
                         ]
-                    picked = self._pick_by_year(rows, parsed.year, season=season, max_ep=max_ep)
-                    if picked:
-                        tid = int(picked["tmdb_id"])
-                        cat_row = self._catalog.get((tid, tmdb_kind))
-                        return {
-                            "confident": True,
-                            "tmdb_id": tid,
-                            "tmdb_kind": tmdb_kind,
-                            "category": (cat_row or {}).get("category") or picked.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv"),
-                            "title": (cat_row or {}).get("title") or picked["title"],
-                            "poster_path": (cat_row or {}).get("poster_path") or "",
-                            "source": "emby",
-                            "reason": "",
-                            "candidates": [],
-                        }
+                        if nq != norm_en and norm_en:
+                            rows = [
+                                r
+                                for r in rows
+                                if not self._latin_title_conflicts(
+                                    norm_en,
+                                    self._catalog.get((int(r["tmdb_id"]), tmdb_kind)) or r,
+                                )
+                            ]
+                        picked = self._pick_by_year(rows, parsed.year, season=season, max_ep=max_ep)
+                        if picked:
+                            tid = int(picked["tmdb_id"])
+                            cat_row = self._catalog.get((tid, tmdb_kind))
+                            return {
+                                "confident": True,
+                                "tmdb_id": tid,
+                                "tmdb_kind": tmdb_kind,
+                                "category": (cat_row or {}).get("category") or picked.get("category") or (parsed.media_type if parsed.media_type != "unknown" else "tv"),
+                                "title": (cat_row or {}).get("title") or picked["title"],
+                                "poster_path": (cat_row or {}).get("poster_path") or "",
+                                "source": "emby",
+                                "reason": "",
+                                "candidates": [],
+                            }
 
         if not allow_api:
             return {

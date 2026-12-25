@@ -93,9 +93,11 @@ _SPINOFF_QUALIFIER_RE = re.compile(
 )
 _REGION_PREFIX_RE = re.compile(
     r"^(?:"
-    r"\[(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|连载|完结|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧|韩综|日综|美综|英综|港综|台综|国综|陆综|泰综|综艺|泰剧|马剧|韩剧|日剧|美剧|英剧|港剧|台剧|陆剧|国产剧)\]\s*"
+    r"\[\s*\]\s*"
+    r"|\[(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|连载|完结|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧|韩综|日综|美综|英综|港综|台综|国综|陆综|泰综|综艺|泰剧|马剧|韩剧|日剧|美剧|英剧|港剧|台剧|陆剧|国产剧)\]\s*"
     r"|(?:(?:19|20)\d{2}年\d{1,2}月新番|新番|国漫|日漫|国创连载|国创|国产动画|动漫|动画|番剧|短剧|泰剧|马剧|韩剧|日剧|美剧|英剧|港剧|台剧|陆剧|国产剧)\s*[|｜:：]?\s*"
-    r"|(?:连载|韩综|日综|美综|英综|港综|台综|国综|陆综|泰综|综艺)[\s|｜:：]+"
+    r"|(?:中国|大陆|内地|香港|台湾|日本|韩国|美国|英国|法国|德国|加拿大|澳大利亚|澳洲|印度|泰国|新加坡|马来西亚|丹麦|瑞典|挪威|芬兰|冰岛|俄罗斯|西班牙|意大利|巴西|墨西哥|欧美|华语|海外|国产|动画|其他)?电影[\s|｜:：]+"
+    r"|(?:连载|韩综|日综|美综|英综|港综|台综|国综|陆综|泰综|综艺|德国剧|法剧|俄剧|西剧|意剧|北欧剧|欧美剧|海外剧|纪录片)[\s|｜:：]+"
     r")+"
 )
 _CCTV_PREFIX_RE = re.compile(r"^中央电视台[^\s|【]+频道\s*")
@@ -535,6 +537,14 @@ _RELEASE_FILENAME_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GENERIC_MEDIA_ALIAS_RE = re.compile(
+    r"^(?:"
+    r"(?:中国|大陆|内地|香港|台湾|日本|韩国|美国|英国|法国|德国|加拿大|澳大利亚|澳洲|印度|泰国|新加坡|马来西亚|丹麦|瑞典|挪威|芬兰|冰岛|俄罗斯|西班牙|意大利|巴西|墨西哥|欧美|华语|海外|国产|动画|其他)?"
+    r"(?:电影|剧集|电视剧|网络剧|纪录片|短片|剧场版)"
+    r"|(?:韩|日|美|英|港|台|陆|泰|马|德|法|俄|印|欧美|海外|国产|大陆|华语|其他)剧"
+    r")$"
+)
+
 
 def is_valid_title_alias(text: str) -> bool:
     """Return True if text is a meaningful show/movie alias rather than subtitle/disc/spec noise."""
@@ -543,6 +553,8 @@ def is_valid_title_alias(text: str) -> bool:
     if not nk or nk.isdigit() or len(nk) < 2:
         return False
     if nk in _ALIAS_STOPWORD_KEYS:
+        return False
+    if _GENERIC_MEDIA_ALIAS_RE.match(nk):
         return False
     if any(sub in nk for sub in _ALIAS_POLLUTION_SUBSTRINGS):
         return False
