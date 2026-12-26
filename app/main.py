@@ -170,4 +170,8 @@ def create_app(*, db_path: Path | None = None, start_scheduler: bool = True) -> 
         def serve_index() -> FileResponse:
             return FileResponse(WEB_DIR / "index.html")
 
+        @app.get("/favicon.ico", include_in_schema=False)
+        def serve_favicon() -> FileResponse:
+            return FileResponse(WEB_DIR / "favicon.svg", media_type="image/svg+xml")
+
     return app
