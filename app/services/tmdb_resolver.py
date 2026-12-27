@@ -22,6 +22,14 @@ _LATIN_STOP_WORDS = frozenset(
     {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "by", "with", "from", "movie", "film"}
 )
 _LATIN_WORD_RE = re.compile(r"[a-z0-9]+")
+_CN_DUB_SUFFIX_RE = re.compile(
+    r"(?:\s*[（(]\s*(?:中配|国配|国语|普通话|中文配音)(?:版)?\s*[）)]|\s*(?:中配版|国配版|国语版|普通话版))\s*$",
+    re.IGNORECASE,
+)
+_CN_DUB_RELEASE_RE = re.compile(
+    r"(?:中配|国配|国语|普通话|中日双语|国日双语|国\s*\|\s*日音轨|日\s*\|\s*国配|bilibili大陆)",
+    re.IGNORECASE,
+)
 
 
 def _norm_movie_no_filler(text: str) -> str:
@@ -125,6 +133,7 @@ class TmdbResolver:
         self._catalog_by_norm: dict[str, list[dict[str, Any]]] = {}
         self._emby_by_norm: dict[str, list[dict[str, Any]]] = {}
         self._emby_by_tmdb: dict[int, dict[str, Any]] = {}
+        self._emby_cn_dub_by_base: dict[str, list[dict[str, Any]]] = {}
         self._miss_cache: dict[tuple[str, str, int | None], tuple[float, dict[str, Any]]] = {}
         self._seasons_meta_attempted: set[int] = set()
         self._s1_eps_attempted: dict[int, float] = {}
@@ -180,6 +189,7 @@ class TmdbResolver:
 
         emby_by_tmdb: dict[int, dict[str, Any]] = {}
         emby_by_norm: dict[str, list[dict[str, Any]]] = {}
+        emby_cn_dub_by_base: dict[str, list[dict[str, Any]]] = {}
         for s in emby_rows:
             tid = s.get("tmdb_id")
             if tid is not None and int(tid) not in emby_by_tmdb:
@@ -190,6 +200,13 @@ class TmdbResolver:
                 if nk and nk not in seen_emby_nk:
                     seen_emby_nk.add(nk)
                     emby_by_norm.setdefault(nk, []).append(s)
+            if tid is not None:
+                raw_emby_title = str(s.get("title") or "").strip()
+                if _CN_DUB_SUFFIX_RE.search(raw_emby_title):
+                    base_title = _CN_DUB_SUFFIX_RE.sub("", raw_emby_title).strip()
+                    base_nk = norm_title(base_title)
+                    if base_nk:
+                        emby_cn_dub_by_base.setdefault(base_nk, []).append(s)
 
         with self._lock:
             self._mappings = mappings
@@ -197,6 +214,7 @@ class TmdbResolver:
             self._catalog_by_norm = cat_by_norm
             self._emby_by_norm = emby_by_norm
             self._emby_by_tmdb = emby_by_tmdb
+            self._emby_cn_dub_by_base = emby_cn_dub_by_base
             self._loaded = True
 
     @staticmethod
@@ -277,6 +295,86 @@ class TmdbResolver:
                     return prior[0]
         return None
 
+    def _maybe_route_to_emby_cn_dub(
+        self,
+        res: dict[str, Any],
+        parsed: ParsedTorrent,
+    ) -> dict[str, Any]:
+        """Route explicit CN-dub/bilingual or CN-numbered releases to a matching Emby CN-dub TMDB entry."""
+        if not res.get("confident") or res.get("tmdb_kind") != "tv" or not res.get("tmdb_id"):
+            return res
+        matched_title = str(res.get("title") or "").strip()
+        if _CN_DUB_SUFFIX_RE.search(matched_title):
+            return res
+        with self._lock:
+            if not self._emby_cn_dub_by_base:
+                return res
+            main_tid = int(res["tmdb_id"])
+            main_cat = self._catalog.get((main_tid, "tv"))
+            probe_names = [
+                matched_title,
+                (main_cat or {}).get("title"),
+                parsed.title_cn,
+                *(parsed.cn_aliases or []),
+            ]
+            cand_rows: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for nm in probe_names:
+                nk = norm_title(str(nm or ""))
+                if not nk:
+                    continue
+                for er in self._emby_cn_dub_by_base.get(nk) or []:
+                    etid = int(er["tmdb_id"])
+                    if etid == main_tid or etid in seen_ids:
+                        continue
+                    seen_ids.add(etid)
+                    cand_rows.append(er)
+            if not cand_rows:
+                return res
+
+            main_yr = (main_cat or {}).get("year") or parsed.year
+            dub_er: dict[str, Any] | None = None
+            for er in cand_rows:
+                er_yr = er.get("year")
+                if main_yr and er_yr and abs(int(main_yr) - int(er_yr)) > 1:
+                    continue
+                dub_er = er
+                break
+            if dub_er is None:
+                return res
+
+            dub_tid = int(dub_er["tmdb_id"])
+            dub_cat = self._catalog.get((dub_tid, "tv"))
+
+        has_dub_signal = bool(_CN_DUB_RELEASE_RE.search(parsed.raw_title or ""))
+        has_ep_overflow = False
+        if not has_dub_signal:
+            season = int(parsed.season or 1)
+            max_ep = max(parsed.episodes or [0])
+            if max_ep > 0:
+                main_meta = (main_cat or {}).get("seasons_meta") or {}
+                main_counts = main_meta.get("counts") if isinstance(main_meta, dict) else {}
+                main_cnt = int((main_counts or {}).get(str(season)) or 0)
+                dub_meta = (dub_cat or {}).get("seasons_meta") or {}
+                dub_counts = dub_meta.get("counts") if isinstance(dub_meta, dict) else {}
+                dub_cnt = max(
+                    int((dub_counts or {}).get(str(season)) or 0),
+                    int(dub_er.get("episode_count") or 0) if season == 1 else 0,
+                )
+                if main_cnt > 0 and max_ep > main_cnt + 5 and dub_cnt >= main_cnt + 5:
+                    has_ep_overflow = True
+
+        if not (has_dub_signal or has_ep_overflow):
+            return res
+
+        routed = dict(res)
+        routed["tmdb_id"] = dub_tid
+        routed["category"] = (dub_cat or {}).get("category") or dub_er.get("category") or res.get("category") or "tv"
+        routed["title"] = (dub_cat or {}).get("title") or dub_er.get("title") or matched_title
+        routed["poster_path"] = (dub_cat or {}).get("poster_path") or res.get("poster_path") or ""
+        routed["source"] = f"{res.get('source') or 'local'}:cn_dub"
+        return routed
+
     def resolve_parsed(
         self,
         parsed: ParsedTorrent,
@@ -284,6 +382,15 @@ class TmdbResolver:
         allow_api: bool = True,
     ) -> dict[str, Any]:
         """Resolve parsed PT item to TMDB using CN aliases, EN filename title, and year."""
+        res = self._resolve_parsed_core(parsed, allow_api=allow_api)
+        return self._maybe_route_to_emby_cn_dub(res, parsed)
+
+    def _resolve_parsed_core(
+        self,
+        parsed: ParsedTorrent,
+        *,
+        allow_api: bool = True,
+    ) -> dict[str, Any]:
         self.ensure_loaded()
         cn_list = [x.strip() for x in parsed.cn_aliases if x and x.strip()]
         if parsed.title_cn and parsed.title_cn not in cn_list:
