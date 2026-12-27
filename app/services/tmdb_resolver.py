@@ -32,6 +32,28 @@ _CN_DUB_RELEASE_RE = re.compile(
 )
 
 
+def is_same_show_dub_variant(row_a: dict[str, Any] | None, row_b: dict[str, Any] | None) -> bool:
+    """Return True if two TMDB TV catalog rows represent the same show differing only by a CN-dub qualifier."""
+    if not row_a or not row_b:
+        return False
+    ya, yb = row_a.get("year"), row_b.get("year")
+    if ya and yb and abs(int(ya) - int(yb)) > 1:
+        return False
+    bases_a = {
+        norm_title(_CN_DUB_SUFFIX_RE.sub("", str(x or "")).strip())
+        for x in (row_a.get("title"), row_a.get("original_title"))
+        if x
+    }
+    bases_b = {
+        norm_title(_CN_DUB_SUFFIX_RE.sub("", str(x or "")).strip())
+        for x in (row_b.get("title"), row_b.get("original_title"))
+        if x
+    }
+    bases_a.discard("")
+    bases_b.discard("")
+    return bool(bases_a & bases_b)
+
+
 def _norm_movie_no_filler(text: str) -> str:
     """Normalize a movie title after stripping English articles and 'movie'/'film' fillers."""
     if not text:

@@ -116,3 +116,65 @@ def test_cn_dub_and_bilingual_releases_route_to_emby_dub_while_jp_stays_main(tmp
     r_op = resolver.resolve_parsed(p_op, allow_api=False)
     assert r_op["confident"] is True
     assert r_op["tmdb_id"] == 37854
+
+
+def test_renamer_preserves_known_cn_dub_tmdb_and_probes_inner_episode_filename(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "dub_renamer.db", start_scheduler=False)
+    _seed_conan_fixture(app)
+    c = app.state.container
+    c.settings_repo.set("tmdb_rename", {"enabled": True, "scan_dirs": []})
+
+    class _FakeQbPool:
+        def __init__(self) -> None:
+            self.file_renames: list[tuple[str, str]] = []
+            self.folder_renames: list[tuple[str, str]] = []
+
+        def list_torrent_files(self, client_cfg, torrent_hash: str):
+            class _F:
+                def __init__(self, name: str) -> None:
+                    self.name = name
+
+            return [
+                _F(
+                    "Detective.Conan.S01.1996.1080p.Bilibili.WEB-DL.H264.AAC-ADWeb/"
+                    "Detective.Conan.S01E1285.1996.1080p.Bilibili.WEB-DL.H264.AAC-ADWeb.mp4"
+                )
+            ]
+
+        def rename_file(self, client_cfg, torrent_hash: str, old_path: str, new_path: str) -> None:
+            self.file_renames.append((old_path, new_path))
+
+        def rename_folder(self, client_cfg, torrent_hash: str, old_path: str, new_path: str) -> None:
+            self.folder_renames.append((old_path, new_path))
+
+    class _FakeTorrent:
+        hash = "deadbeef1285"
+        name = "Detective.Conan.S01.1996.1080p.Bilibili.WEB-DL.H264.AAC-ADWeb"
+        save_path = "/downloads/web"
+        category = "web"
+        state = "stoppedDL"
+
+    client_cfg = {"name": "local-qb1", "host": "http://localhost:8080", "username": "", "password": "", "enabled": 1}
+
+    # Case A: known_tmdb_id=320594 passed from download_record -> must NOT be overridden back to 30983
+    c.renamer_service.qb_pool = _FakeQbPool()
+    tid_a, ops_a, _ = c.renamer_service._plan_qb_torrent_ops(
+        client_cfg,
+        _FakeTorrent(),
+        known_tmdb_id=320594,
+    )
+    assert tid_a == 320594
+    assert ops_a
+    assert all("[tmdb=320594]" in op["new_path"] for op in ops_a)
+    assert not any("[tmdb=30983]" in op["new_path"] for op in ops_a)
+
+    # Case B: no known_tmdb_id (manual torrent) -> probes inner video filename with S01E1285 and routes to 320594
+    tid_b, ops_b, _ = c.renamer_service._plan_qb_torrent_ops(
+        client_cfg,
+        _FakeTorrent(),
+        known_tmdb_id=None,
+    )
+    assert tid_b == 320594
+    assert ops_b
+    assert all("[tmdb=320594]" in op["new_path"] for op in ops_b)
+

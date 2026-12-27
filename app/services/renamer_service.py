@@ -38,7 +38,7 @@ from app.domain.renamer_logic import (
 from app.domain.spec import matches_offset_pattern, matches_offset_qualifiers, normalize_tmdb_season_episode
 from app.domain.target_scope import is_client_in_chase_scope, is_torrent_in_chase_scope, list_chase_targets
 from app.services.auto_offset import ensure_auto_single_season_offset_rule
-from app.services.tmdb_resolver import TmdbResolver
+from app.services.tmdb_resolver import TmdbResolver, is_same_show_dub_variant
 
 logger = logging.getLogger(__name__)
 _QB_SKIP_RENAME_STATES = frozenset(
@@ -384,11 +384,17 @@ class RenamerService:
             cand_texts = [t_name]
             if "/" in rel_files[0]:
                 cand_texts.append(rel_files[0].split("/", 1)[0])
+            video_name = ""
             for rf in rel_files:
                 if Path(rf).suffix.lower() in VIDEO_EXTS:
-                    cand_texts.append(Path(rf).name)
+                    video_name = Path(rf).name
+                    cand_texts.append(video_name)
                     break
-            for ct in cand_texts:
+            probe_order = list(cand_texts)
+            if video_name and not parse_torrent_title(self._strip_tmdb_tag(t_name)).episodes:
+                if parse_torrent_title(self._strip_tmdb_tag(video_name)).episodes:
+                    probe_order = [video_name, *[x for x in cand_texts if x != video_name]]
+            for ct in probe_order:
                 clean_ct = self._strip_tmdb_tag(ct)
                 if not clean_ct:
                     continue
@@ -401,18 +407,23 @@ class RenamerService:
                 cat_repo = getattr(self.tmdb_resolver, "catalog_repo", None)
                 if cat_repo is not None:
                     known_refs: list[str] = []
-                    for tk in ("tv", "movie"):
-                        krow = cat_repo.get(resolved_tid, tk)
-                        if krow:
-                            known_refs.extend(
-                                [
-                                    str(krow.get("title") or ""),
-                                    str(krow.get("original_title") or ""),
-                                    *(str(a or "") for a in (krow.get("aliases") or [])),
-                                ]
-                            )
-                    if known_refs:
-                        known_matches_torrent = self._titles_consistent_with_torrent(cand_texts, known_refs)
+                    known_tv_row = cat_repo.get(resolved_tid, "tv")
+                    local_tv_row = cat_repo.get(int(local_res["tmdb_id"]), "tv")
+                    if is_same_show_dub_variant(known_tv_row, local_tv_row):
+                        known_matches_torrent = True
+                    if not known_matches_torrent:
+                        for tk in ("tv", "movie"):
+                            krow = known_tv_row if tk == "tv" else cat_repo.get(resolved_tid, tk)
+                            if krow:
+                                known_refs.extend(
+                                    [
+                                        str(krow.get("title") or ""),
+                                        str(krow.get("original_title") or ""),
+                                        *(str(a or "") for a in (krow.get("aliases") or [])),
+                                    ]
+                                )
+                        if known_refs:
+                            known_matches_torrent = self._titles_consistent_with_torrent(cand_texts, known_refs)
                 if not known_matches_torrent:
                     logger.warning(
                         "下载前重命名拦截 TMDB 错位 (%s): 传入 %s，片名匹配 %s，已自动纠正",
