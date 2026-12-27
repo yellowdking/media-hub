@@ -55,6 +55,12 @@ _CJK_INLINE_DIGIT_RE = re.compile(r"([\u4e00-\u9fff])([2-5])([\u4e00-\u9fff])")
 _DIGIT_TO_ROMAN: dict[str, str] = {"2": "II", "3": "III", "4": "IV", "5": "V"}
 _COLON_PREFIX_RE = re.compile(r"^(.+?)\s*[:：]\s*.+$")
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_EDITION_SUFFIX_RE = re.compile(
+    r"(?:\s*[（(]\s*(?:中配|国语|普通话|日配|日语|粤语|台配|中文|配音|未删减|重制|重置|修正|蓝光|高码|dub|mandarin|cantonese|chinese\s*dub)(?:版)?\s*[）)]"
+    r"|\s*(?:中配版|国语版|普通话版|日配版|粤语版|台配版|配音版))\s*$",
+    re.IGNORECASE,
+)
+_SE_PAIR_RE = re.compile(r"S(\d+)E(\d+)", re.IGNORECASE)
 
 DEFAULT_HOTLIST_CONFIG: dict[str, Any] = {
     "enabled": True,
@@ -343,6 +349,168 @@ def _extract_colon_prefix(title: str) -> str:
         return ""
     min_len = 2 if _HAS_CJK_RE.search(prefix) else 4
     return prefix if len(n_prefix) >= min_len else ""
+
+
+def strip_edition_suffix(title: str) -> str:
+    """Strip trailing dub/language/edition qualifiers such as '（中配）' or '普通话版'."""
+    cur = (title or "").strip()
+    for _ in range(3):
+        nxt = _EDITION_SUFFIX_RE.sub("", cur).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _extract_year(cat_row: dict[str, Any]) -> int | None:
+    raw_yr = cat_row.get("year")
+    if raw_yr is not None:
+        try:
+            y = int(raw_yr)
+            if 1900 <= y <= 2100:
+                return y
+        except (TypeError, ValueError):
+            pass
+    meta = cat_row.get("seasons_meta") if isinstance(cat_row.get("seasons_meta"), dict) else {}
+    fa = str(meta.get("first_air_date") or "")[:4]
+    return int(fa) if fa.isdigit() else None
+
+
+def find_same_title_emby_duplicate(
+    cat_row: dict[str, Any],
+    emby_rows: list[dict[str, Any]],
+    *,
+    fallback_title: str = "",
+) -> dict[str, Any] | None:
+    """Detect an existing Emby series with the same base title and year under another TMDB ID (e.g. dub split)."""
+    if not emby_rows:
+        return None
+    cat_norms: set[str] = set()
+    raw_candidates = [
+        cat_row.get("title"),
+        cat_row.get("original_title"),
+        fallback_title,
+        *(cat_row.get("aliases") or []),
+    ]
+    for raw in raw_candidates:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        for variant in (s, strip_edition_suffix(s)):
+            nv = norm_title(variant)
+            min_len = 2 if _HAS_CJK_RE.search(variant) else 4
+            if len(nv) >= min_len:
+                cat_norms.add(nv)
+    if not cat_norms:
+        return None
+
+    cat_year = _extract_year(cat_row)
+    for er in emby_rows:
+        er_year: int | None = None
+        if er.get("year") is not None:
+            try:
+                er_year = int(er["year"])
+            except (TypeError, ValueError):
+                er_year = None
+        if cat_year is not None and er_year is not None and abs(cat_year - er_year) > 1:
+            continue
+
+        matched = False
+        had_suffix = False
+        for field in (er.get("title"), er.get("original_title")):
+            s = str(field or "").strip()
+            if not s:
+                continue
+            stripped = strip_edition_suffix(s)
+            if stripped != s:
+                had_suffix = True
+            for variant in (s, stripped):
+                nv = norm_title(variant)
+                min_len = 2 if _HAS_CJK_RE.search(variant) else 4
+                if len(nv) >= min_len and nv in cat_norms:
+                    matched = True
+                    break
+            if matched:
+                break
+        if not matched:
+            continue
+        if cat_year is None or er_year is None:
+            er_exact = norm_title(str(er.get("title") or ""))
+            if not had_suffix and er_exact not in cat_norms:
+                continue
+        return er
+    return None
+
+
+def is_long_running_catalog_show(cat_row: dict[str, Any], *, today: date | None = None) -> bool:
+    """Return True for established multi-year catalog shows whose full backfill would pull massive history."""
+    ref_today = today or datetime.now(timezone.utc).date()
+    first_year = _extract_year(cat_row)
+    if first_year is None or first_year > ref_today.year - 2:
+        return False
+    meta = cat_row.get("seasons_meta") if isinstance(cat_row.get("seasons_meta"), dict) else {}
+    counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
+    counts_total = 0
+    for k, v in counts.items():
+        try:
+            if int(k) >= 1 and int(v or 0) > 0:
+                counts_total += int(v)
+        except (TypeError, ValueError):
+            continue
+    aired_total = len(cat_row.get("aired_episodes") or [])
+    total_eps = max(aired_total, counts_total)
+    num_seasons = max(int(cat_row.get("number_of_seasons") or 0), len([k for k in counts if str(k).isdigit() and int(k) >= 1]))
+    return total_eps >= 80 or num_seasons >= 8
+
+
+def latest_aired_anchor(cat_row: dict[str, Any]) -> tuple[int, int]:
+    """Compute the latest aired (season, episode) anchor for only-new hotlist subscriptions."""
+    best: tuple[int, int] = (0, 0)
+    meta = cat_row.get("seasons_meta") if isinstance(cat_row.get("seasons_meta"), dict) else {}
+    la = meta.get("last_aired")
+    if isinstance(la, dict):
+        s_i = int(la.get("season") or 0)
+        e_i = int(la.get("episode") or 0)
+        if s_i >= 1 and e_i >= 1 and (s_i, e_i) > best:
+            best = (s_i, e_i)
+
+    for item in cat_row.get("aired_episodes") or []:
+        pair = (0, 0)
+        if isinstance(item, dict):
+            pair = (int(item.get("season") or 1), int(item.get("episode") or 0))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            try:
+                pair = (int(item[0]), int(item[1]))
+            except (TypeError, ValueError):
+                pair = (0, 0)
+        elif isinstance(item, int) and item > 0:
+            pair = (1, int(item))
+        elif isinstance(item, str):
+            txt = item.strip()
+            m = _SE_PAIR_RE.search(txt)
+            if m:
+                pair = (int(m.group(1)), int(m.group(2)))
+            elif txt.isdigit() and int(txt) > 0:
+                pair = (1, int(txt))
+        if pair[0] >= 1 and pair[1] >= 1 and pair > best:
+            best = pair
+
+    if best > (0, 0):
+        return best
+
+    counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
+    for k, v in counts.items():
+        try:
+            s_i, e_i = int(k), int(v or 0)
+        except (TypeError, ValueError):
+            continue
+        if s_i >= 1 and e_i >= 1 and (s_i, e_i) > best:
+            best = (s_i, e_i)
+    if best > (0, 0):
+        return best
+
+    num_seasons = int(cat_row.get("number_of_seasons") or 0)
+    return (num_seasons, 1) if num_seasons >= 1 else (0, 0)
 
 
 class HotlistService:
@@ -1100,7 +1268,8 @@ class HotlistService:
             )
 
             resolved_cache: dict[str, dict[str, Any]] = dict(state_prev.get("resolved") or {})
-            emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
+            emby_rows = self.emby_repo.list_series()
+            emby_by_tmdb = {int(r["tmdb_id"]): r for r in emby_rows if r.get("tmdb_id") is not None}
             detail_budget = [MAX_DOUBAN_DETAIL_PER_SYNC]
 
             subscribed_ids: list[int] = []
@@ -1190,13 +1359,29 @@ class HotlistService:
                             revived_ids.append(tid)
                             action = "revived"
                 else:
-                    spec_fields = build_hotlist_subscription_spec(cat, chase_policy=chase_policy)
-                    self._bind_local_rss_for_tmdb(tid)
-                    is_ended = bool((cat_row or {}).get("is_ended")) or str(
-                        (cat_row or {}).get("status") or ""
-                    ).strip().lower() in ("ended", "canceled")
-                    self.subs_repo.upsert(
-                        {
+                    dup_emby = (
+                        None
+                        if in_emby
+                        else find_same_title_emby_duplicate(
+                            cat_row or {}, emby_rows, fallback_title=item["title"]
+                        )
+                    )
+                    if dup_emby is not None:
+                        logger.info(
+                            "热播榜跳过重复订阅 %s (tmdb=%s): Emby 已有同名剧集 %s (tmdb=%s)",
+                            (cat_row or {}).get("title") or res["title"],
+                            tid,
+                            dup_emby.get("title") or "",
+                            dup_emby.get("tmdb_id"),
+                        )
+                        action = "in_library"
+                    else:
+                        spec_fields = build_hotlist_subscription_spec(cat, chase_policy=chase_policy)
+                        self._bind_local_rss_for_tmdb(tid)
+                        is_ended = bool((cat_row or {}).get("is_ended")) or str(
+                            (cat_row or {}).get("status") or ""
+                        ).strip().lower() in ("ended", "canceled")
+                        sub_payload: dict[str, Any] = {
                             "tmdb_id": tid,
                             "tmdb_kind": "tv",
                             "category": cat,
@@ -1205,9 +1390,22 @@ class HotlistService:
                             **spec_fields,
                             "status": "completed" if (is_ended and in_emby) else "active",
                         }
-                    )
-                    subscribed_ids.append(tid)
-                    action = "subscribed"
+                        if not in_emby and is_long_running_catalog_show(cat_row or {}, today=ref_today):
+                            anc_s, anc_e = latest_aired_anchor(cat_row or {})
+                            if anc_s > 0 or anc_e > 0:
+                                sub_payload["only_new"] = True
+                                sub_payload["anchor_season"] = anc_s
+                                sub_payload["anchor_episode"] = anc_e
+                                logger.info(
+                                    "热播榜长篇老剧自动开启仅追新集: %s (tmdb=%s, anchor=S%02dE%02d)",
+                                    sub_payload["title"],
+                                    tid,
+                                    anc_s,
+                                    anc_e,
+                                )
+                        self.subs_repo.upsert(sub_payload)
+                        subscribed_ids.append(tid)
+                        action = "subscribed"
 
                 summary_items.append(
                     {
@@ -1266,6 +1464,8 @@ class HotlistService:
                 for sub in candidates:
                     if rss_backfilled >= MAX_RSS_BACKFILL_PER_SYNC:
                         break
+                    if bool(sub.get("only_new")):
+                        continue
                     tid = int(sub["tmdb_id"])
                     if tid in cached_rss_tids or tid in emby_by_tmdb:
                         continue

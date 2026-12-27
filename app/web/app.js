@@ -493,6 +493,7 @@ function _renderHotlistItemsHtml(st) {
     subscribed: ["新订", "tag-ok"],
     revived: ["续追", "tag-ok"],
     existing: ["追更中", ""],
+    in_library: ["已在库", ""],
     ignored: ["已忽略", ""],
     paused: ["已暂停", ""],
     unmatched: ["未匹配", "tag-warn"],
