@@ -221,16 +221,24 @@ def dismiss_pending(ident_id: int, request: Request) -> dict[str, bool]:
 
 @router.get("/chase-policy")
 def get_chase_policy(request: Request) -> dict[str, Any]:
-    return normalize_chase_policy(request.app.state.container.settings_repo.get("chase_policy"))
+    sr = request.app.state.container.settings_repo
+    pol = normalize_chase_policy(sr.get("chase_policy"))
+    hotlist_enabled = bool((sr.get("hotlist") or {}).get("enabled", False))
+    if hotlist_enabled:
+        pol["auto_ep1_tv_donghua"] = False
+    return {**pol, "hotlist_enabled": hotlist_enabled}
 
 
 @router.put("/chase-policy")
 def update_chase_policy(payload: ChasePolicyReq, request: Request) -> dict[str, Any]:
     c = request.app.state.container
     existing = normalize_chase_policy(c.settings_repo.get("chase_policy"))
+    hotlist_enabled = bool((c.settings_repo.get("hotlist") or {}).get("enabled", False))
     raw = payload.model_dump()
     if raw.get("auto_ep1_tv_donghua") is None:
         raw["auto_ep1_tv_donghua"] = existing["auto_ep1_tv_donghua"]
+    if hotlist_enabled:
+        raw["auto_ep1_tv_donghua"] = False
     if raw.get("auto_anime") is None:
         raw["auto_anime"] = existing["auto_anime"]
     pol = normalize_chase_policy(raw)
@@ -275,10 +283,14 @@ def update_chase_policy(payload: ChasePolicyReq, request: Request) -> dict[str, 
                 )
             updated_subs += 1
     try:
+        c.wall_service.backfill_unresolved_rss_tmdb(max_api_queries=60)
+    except Exception:
+        pass
+    try:
         c.wall_service.sync_auto_subscriptions()
     except Exception:
         pass
-    return {**pol, "updated_subs": updated_subs}
+    return {**pol, "hotlist_enabled": hotlist_enabled, "updated_subs": updated_subs}
 
 
 @router.get("/hotlist")

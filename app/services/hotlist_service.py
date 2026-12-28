@@ -573,6 +573,10 @@ class HotlistService:
     def update_config(self, raw: dict[str, Any]) -> dict[str, Any]:
         cfg = normalize_hotlist_config(raw)
         self.settings_repo.set("hotlist", cfg)
+        if cfg["enabled"]:
+            cur_pol = self.settings_repo.get("chase_policy") or {}
+            if cur_pol.get("auto_ep1_tv_donghua"):
+                self.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": False})
         return self.get_status_view()
 
     def get_status_view(self) -> dict[str, Any]:

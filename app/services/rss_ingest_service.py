@@ -156,6 +156,7 @@ class RssIngestService:
         self._run_rss_rules_cb = run_rss_rules_cb
         self.rss_rules_repo = rss_rules_repo
         self._poll_lock = threading.Lock()
+        self._backfill_lock = threading.Lock()
         self._search_cooldown: dict[int, float] = {}
         self._feed_backoff: dict[int, tuple[int, float]] = {}
         self._domain_last_fetch: dict[str, float] = {}
@@ -434,7 +435,8 @@ class RssIngestService:
                         logger.debug("清理旧 RSS 规则历史失败: %s", exc)
 
         feeds_polled = len(feeds) - skipped_cooldown - len(errors)
-        if feeds_polled > 0 or force:
+        backfill_res = self.backfill_unresolved_tmdb(max_api_queries=25)
+        if feeds_polled > 0 or force or int(backfill_res.get("bound_items") or 0) > 0:
             dl_res = self._run_auto_download_cb()
             rules_res = self._run_rss_rules_cb() if self._run_rss_rules_cb is not None else {"status": "skipped"}
         else:
@@ -444,10 +446,99 @@ class RssIngestService:
             "feeds_polled": feeds_polled,
             "skipped_cooldown": skipped_cooldown,
             "fetched_total": fetched_total,
+            "backfill": backfill_res,
             "errors": errors,
             "auto_download": dl_res,
             "rss_rules": rules_res,
         }
+
+    def backfill_unresolved_tmdb(self, *, max_api_queries: int = 50) -> dict[str, int]:
+        """Resolve cached chase-feed RSS items missing tmdb_id that now pass untracked eligibility."""
+        if not self._backfill_lock.acquire(blocking=False):
+            return {"checked_groups": 0, "resolved_groups": 0, "bound_items": 0, "api_queries": 0, "skipped": 1}
+        try:
+            self.tmdb_resolver.ensure_loaded()
+            chase_feeds = [
+                int(f["id"])
+                for f in self.feeds_repo.list(enabled_only=True)
+                if bool(f.get("for_chase", True))
+            ]
+            if not chase_feeds:
+                return {"checked_groups": 0, "resolved_groups": 0, "bound_items": 0, "api_queries": 0}
+
+            rows = self.rss_items_repo.list_unresolved(feed_ids=chase_feeds, limit=2000)
+            if not rows:
+                return {"checked_groups": 0, "resolved_groups": 0, "bound_items": 0, "api_queries": 0}
+
+            chase_policy = self.settings_repo.get("chase_policy")
+            groups: dict[tuple[Any, ...], tuple[Any, list[str]]] = {}
+            for row in rows:
+                raw_title = str(row.get("raw_title") or "")
+                rss_cat = str(row.get("rss_category") or "")
+                if is_non_video_title(raw_title, rss_cat):
+                    continue
+                parsed = parse_torrent_title(
+                    raw_title,
+                    site_name=str(row.get("feed_name") or ""),
+                    rss_category=rss_cat,
+                    enclosure_bytes=int(row.get("enclosure_bytes") or 0),
+                )
+                if parsed.media_type == "short_drama":
+                    continue
+                est_cat = parsed.media_type if parsed.media_type != "unknown" else "tv"
+                sp = build_spec_profile(parsed, est_cat)
+                if not is_item_eligible_untracked(est_cat, parsed, sp, chase_policy=chase_policy):
+                    continue
+                cache_k = (
+                    norm_title(parsed.title_cn),
+                    norm_title(parsed.title_en or parsed.main_title),
+                    parsed.year,
+                    int(parsed.season or 1),
+                    "movie" if parsed.media_type == "movie" else "tv",
+                )
+                if not (cache_k[0] or cache_k[1]):
+                    continue
+                entry = groups.get(cache_k)
+                if entry is None:
+                    groups[cache_k] = (parsed, [str(row["guid_key"])])
+                else:
+                    entry[1].append(str(row["guid_key"]))
+
+            if not groups:
+                return {"checked_groups": 0, "resolved_groups": 0, "bound_items": 0, "api_queries": 0}
+
+            has_tmdb = self.tmdb_resolver.get_tmdb_client() is not None
+            api_queries = 0
+            resolved_groups = 0
+            bound_items = 0
+            for parsed, gks in groups.values():
+                res = self.tmdb_resolver.resolve_parsed(parsed, allow_api=False)
+                if not res.get("confident") and has_tmdb and api_queries < max_api_queries:
+                    res = self.tmdb_resolver.resolve_parsed(parsed, allow_api=True)
+                    api_queries += 1
+                if res.get("confident") and res.get("tmdb_id"):
+                    tid = int(res["tmdb_id"])
+                    tkind = str(res.get("tmdb_kind") or ("movie" if parsed.media_type == "movie" else "tv"))
+                    self.rss_items_repo.bind_tmdb_for_guid_keys(gks, tid, tkind)
+                    resolved_groups += 1
+                    bound_items += len(gks)
+
+            if bound_items > 0:
+                logger.info(
+                    "历史 RSS TMDB 补识别完成: 检查 %d 组, 命中 %d 组 (%d 条), API 查询 %d 次",
+                    len(groups),
+                    resolved_groups,
+                    bound_items,
+                    api_queries,
+                )
+            return {
+                "checked_groups": len(groups),
+                "resolved_groups": resolved_groups,
+                "bound_items": bound_items,
+                "api_queries": api_queries,
+            }
+        finally:
+            self._backfill_lock.release()
 
     def search_missing_via_rss(
         self,

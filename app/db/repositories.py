@@ -626,6 +626,24 @@ class RssItemsRepo:
             )
         return [self._hydrate(r) for r in rows]
 
+    def list_unresolved(self, *, feed_ids: list[int] | None = None, limit: int = 1000) -> list[dict[str, Any]]:
+        clauses = ["tmdb_id IS NULL"]
+        params: list[Any] = []
+        if feed_ids:
+            placeholders = ",".join("?" for _ in feed_ids)
+            clauses.append(f"feed_id IN ({placeholders})")
+            params.extend(feed_ids)
+        where = " WHERE " + " AND ".join(clauses)
+        params.append(limit)
+        with self.db.transaction() as conn:
+            rows = _rows_to_dicts(
+                conn.execute(
+                    f"SELECT * FROM rss_items {where} ORDER BY fetched_at DESC, rowid DESC LIMIT ?",
+                    params,
+                ).fetchall()
+            )
+        return [self._hydrate(r) for r in rows]
+
     def get(self, guid_key: str) -> dict[str, Any] | None:
         with self.db.transaction() as conn:
             row = _row_to_dict(conn.execute("SELECT * FROM rss_items WHERE guid_key = ?", (guid_key,)).fetchone())

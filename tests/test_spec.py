@@ -21,6 +21,8 @@ def test_auto_subscribe_tv_ep1_4k_hdr_vs_dv_and_sdr() -> None:
     assert check_auto_subscribe_eligibility("tv", [(ep1_hdr, build_spec_profile(ep1_hdr, "tv"))]) is None
 
     ep1_policy = {"auto_ep1_tv_donghua": True}
+    # When hotlist is enabled, blind TV/donghua Ep1 auto-subscribe must stay blocked
+    assert check_auto_subscribe_eligibility("tv", [(ep1_hdr, build_spec_profile(ep1_hdr, "tv"))], ep1_policy, hotlist_enabled=True) is None
     auto_ok = check_auto_subscribe_eligibility("tv", [(ep1_hdr, build_spec_profile(ep1_hdr, "tv"))], ep1_policy)
     assert auto_ok is not None
     assert auto_ok["target_spec_key"] == "2160p:HDR"
@@ -149,7 +151,10 @@ def test_untracked_eligibility_and_same_spec_volume_wash() -> None:
     p_short = parse_torrent_title("[短剧]Short S01 1080p WEB-DL-TeamWebA[短剧][350 MB]")
 
     assert is_item_eligible_untracked("tv", p_1080, build_spec_profile(p_1080, "tv")) is False
-    assert is_item_eligible_untracked("tv", p_2160_sdr, build_spec_profile(p_2160_sdr, "tv")) is False
+    # 2160p SDR is eligible when sdr_fallback=True (default) so 4K SDR shows (e.g. MGTV) get TMDB-resolved and shown on wall,
+    # while remaining hidden when sdr_fallback=False.
+    assert is_item_eligible_untracked("tv", p_2160_sdr, build_spec_profile(p_2160_sdr, "tv")) is True
+    assert is_item_eligible_untracked("tv", p_2160_sdr, build_spec_profile(p_2160_sdr, "tv"), {"sdr_fallback": False}) is False
     assert is_item_eligible_untracked("tv", p_2160_hdr, build_spec_profile(p_2160_hdr, "tv")) is True
     assert is_item_eligible_untracked("tv", p_2160_dv, build_spec_profile(p_2160_dv, "tv")) is False
     assert is_item_eligible_untracked("anime", p_baha, build_spec_profile(p_baha, "anime")) is False

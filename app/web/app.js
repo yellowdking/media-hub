@@ -459,6 +459,10 @@ async function openChasePolicyDrawer() {
   const mkPills = (id, activeSet) => CHASE_TAG_OPTS.map(
     ([v, lbl]) => `<span class="pill ${activeSet.has(v) ? "active" : ""}" data-tag="${v}" onclick="toggleChaseExclPill(this)">${lbl}</span>`
   ).join("");
+  const hlOn = pol.hotlist_enabled === true;
+  const ep1RowHtml = hlOn
+    ? `<div class="switch-row"><span>剧集首集自动追更 <span class="tag" style="margin-left:4px">热播榜</span></span>${switchHtml('id="cpAutoEp1"', false, "disabled")}</div>`
+    : `<div class="switch-row"><span>剧集首集自动追更</span>${switchHtml('id="cpAutoEp1"', pol.auto_ep1_tv_donghua === true)}</div>`;
   openDrawer("默认追更规则", `
     <div class="field-lbl" style="margin-bottom:6px">剧集 / 国漫</div>
     <div class="grid-2" style="margin-bottom:8px">
@@ -479,7 +483,7 @@ async function openChasePolicyDrawer() {
       <div class="pill-group" id="cpAnExclPills">${mkPills("cpAnExclPills", anExcl)}</div>
     </div>
     <div class="switch-row"><span>仅排除纯 DV</span>${switchHtml('id="cpPureDv"', hasPureDv, 'onchange="onChasePureDvChange(this)"')}</div>
-    <div class="switch-row"><span>剧集首集自动追更</span>${switchHtml('id="cpAutoEp1"', pol.auto_ep1_tv_donghua === true)}</div>
+    ${ep1RowHtml}
     <div class="switch-row"><span>番剧自动追更</span>${switchHtml('id="cpAutoAnime"', pol.auto_anime !== false)}</div>
     <div class="switch-row"><span>番剧 CR 优先</span>${switchHtml('id="cpAnCr"', pol.anime_require_cr !== false)}</div>
     <div class="switch-row"><span>低规格兜底</span>${switchHtml('id="cpSdrFb"', pol.sdr_fallback !== false)}</div>
@@ -630,7 +634,10 @@ async function saveChasePolicyDrawer() {
       anime_min_tag: document.getElementById("cpAnTag").value,
       anime_exclude_tags: anTags,
       anime_require_cr: document.getElementById("cpAnCr").checked,
-      auto_ep1_tv_donghua: document.getElementById("cpAutoEp1").checked,
+      auto_ep1_tv_donghua: (() => {
+        const el = document.getElementById("cpAutoEp1");
+        return Boolean(el && !el.disabled && el.checked);
+      })(),
       auto_anime: document.getElementById("cpAutoAnime").checked,
       sdr_fallback: document.getElementById("cpSdrFb").checked,
       apply_to_auto_subs: document.getElementById("cpApplyAuto").checked,

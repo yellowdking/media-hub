@@ -351,11 +351,13 @@ def check_auto_subscribe_eligibility(
     category: str,
     parsed_items: list[tuple[ParsedTorrent, SpecProfile]],
     chase_policy: dict[str, Any] | None = None,
+    *,
+    hotlist_enabled: bool = False,
 ) -> dict[str, Any] | None:
-    """Auto-subscribe TV/Donghua (Ep1 meeting policy) and Anime (meeting anime policy)."""
+    """Auto-subscribe TV/Donghua (Ep1 meeting policy when hotlist is off) and Anime (meeting anime policy)."""
     pol = normalize_chase_policy(chase_policy)
     if category in ("tv", "donghua"):
-        if not pol["auto_ep1_tv_donghua"]:
+        if hotlist_enabled or not pol["auto_ep1_tv_donghua"]:
             return None
         floor = _policy_to_rule_sub(category, pol, sdr_fallback=False)
         has_ep1_match = any(
@@ -487,7 +489,14 @@ def is_item_eligible_untracked(
     pol = normalize_chase_policy(chase_policy)
     if category in ("tv", "donghua", "unknown"):
         floor = _policy_to_rule_sub("tv", pol, sdr_fallback=False)
-        return match_candidate_to_subscription(spec, floor) == 2
+        if match_candidate_to_subscription(spec, floor) == 2:
+            return True
+        if pol["sdr_fallback"] and not _is_spec_excluded(spec, floor):
+            cand_rr = RES_RANK.get(normalize_resolution(spec.resolution) or spec.resolution, 0)
+            targ_rr = RES_RANK.get(floor["target_resolution"], 4)
+            if cand_rr >= targ_rr:
+                return True
+        return False
     if category == "anime":
         floor = _policy_to_rule_sub("anime", pol, sdr_fallback=False)
         return match_candidate_to_subscription(spec, floor) == 2

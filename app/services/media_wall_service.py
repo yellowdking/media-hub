@@ -153,6 +153,9 @@ class MediaWallService:
     def poll_all_feeds(self, *, force: bool = False) -> dict[str, Any]:
         return self.rss_ingest.poll_all_feeds(force=force)
 
+    def backfill_unresolved_rss_tmdb(self, *, max_api_queries: int = 50) -> dict[str, int]:
+        return self.rss_ingest.backfill_unresolved_tmdb(max_api_queries=max_api_queries)
+
     def search_missing_via_rss(
         self,
         tmdb_id: int,
@@ -555,6 +558,7 @@ class MediaWallService:
             emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
         if chase_policy is None:
             chase_policy = self.settings_repo.get("chase_policy")
+        hotlist_enabled = bool((self.settings_repo.get("hotlist") or {}).get("enabled", False))
         if grouped is None:
             grouped, _ = self._collect_media_groups(
                 cat_map=cat_map,
@@ -577,7 +581,12 @@ class MediaWallService:
             auto_spec = (
                 build_emby_auto_subscription_spec(grp["category"], items, chase_policy=chase_policy)
                 if in_emby
-                else check_auto_subscribe_eligibility(grp["category"], items, chase_policy=chase_policy)
+                else check_auto_subscribe_eligibility(
+                    grp["category"],
+                    items,
+                    chase_policy=chase_policy,
+                    hotlist_enabled=hotlist_enabled,
+                )
             )
             if auto_spec is None:
                 continue

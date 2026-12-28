@@ -161,7 +161,8 @@ def test_v4_api_end_to_end(tmp_path: Path) -> None:
             ],
         )
 
-        # Home wall shows only unsubscribed/non-Emby 88889; 88888 auto-enrolls into Following when auto_ep1_tv_donghua is enabled
+        # Home wall shows only unsubscribed/non-Emby 88889; 88888 auto-enrolls into Following when hotlist is off and auto_ep1_tv_donghua is enabled
+        c.settings_repo.patch("hotlist", {"enabled": False})
         c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
         wall = client.get("/api/wall?category=tv").json()
         assert len(wall["cards"]) == 1
@@ -434,10 +435,16 @@ def test_wall_visibility_pending_category_short_drama_and_completed_wash(tmp_pat
         wall_tv = client.get("/api/wall?category=tv").json()
         tv_titles = {x["title"] for x in wall_tv["cards"]}
         assert "礼物" not in tv_titles
-        assert "你却爱着一个他" not in tv_titles
+        assert "你却爱着一个他" in tv_titles  # 2160p SDR visible when sdr_fallback=True
         assert "库内标清剧" not in tv_titles  # auto-enrolled into Following
         assert "完结洗版剧" not in tv_titles  # already subscribed (completed)
         assert "半途4K剧" in tv_titles
+
+        # When sdr_fallback is turned off, 2160p SDR is hidden again
+        c.settings_repo.patch("chase_policy", {"sdr_fallback": False})
+        wall_tv_strict = client.get("/api/wall?category=tv").json()
+        assert "你却爱着一个他" not in {x["title"] for x in wall_tv_strict["cards"]}
+        c.settings_repo.patch("chase_policy", {"sdr_fallback": True})
 
         # Pending RSS under category=tv only includes 2160p HDR TV (no short_drama, no Baha, no CR anime)
         pend_tv_titles = [r["title_guess"] for r in wall_tv["pending_rss"]]
@@ -798,6 +805,7 @@ def test_rename_qb_client_cascades_all_references(tmp_path: Path) -> None:
 def test_complete_pack_auto_download_dedup_and_upgrade(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "packs.db", start_scheduler=False)
     c = app.state.container
+    c.settings_repo.patch("hotlist", {"enabled": False})
     c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
 
     with TestClient(app) as client:
@@ -929,6 +937,7 @@ def test_complete_pack_auto_download_dedup_and_upgrade(tmp_path: Path) -> None:
 def test_multi_download_targets_crud_routing_and_client_isolation(tmp_path: Path, monkeypatch) -> None:
     app = create_app(db_path=tmp_path / "targets.db", start_scheduler=False)
     c = app.state.container
+    c.settings_repo.patch("hotlist", {"enabled": False})
     c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
 
     with TestClient(app) as client:
@@ -1033,6 +1042,132 @@ def test_multi_download_targets_crud_routing_and_client_isolation(tmp_path: Path
         no_tgt = client.post("/api/wall/download", json={"guid_key": "rt_tv2"})
         assert no_tgt.status_code == 404
         assert "未配置追更下载路径与分类" in no_tgt.json()["detail"]
+
+
+def test_hotlist_ep1_mutual_exclusion_and_chase_policy_tmdb_backfill(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(db_path=tmp_path / "hotlist_mutex.db", start_scheduler=False)
+    c = app.state.container
+
+    with TestClient(app) as client:
+        feed = client.post(
+            "/api/rss/feeds",
+            json={"name": "SiteMGTV", "url": "https://example.com/mgtv.xml", "interval_seconds": 600},
+        ).json()
+
+        # 1. Seed a 2160p HDR Ep1 show (must NOT auto-subscribe while hotlist is enabled)
+        c.catalog_repo.upsert(
+            {
+                "tmdb_id": 92001,
+                "tmdb_kind": "tv",
+                "category": "tv",
+                "title": "热播互斥测试剧",
+                "original_title": "Hotlist Mutex Show",
+                "year": 2026,
+                "aliases": ["热播互斥测试剧", "Hotlist Mutex Show"],
+            }
+        )
+        # 2. Seed an unresolved 2160p SDR show (like MGTV 美顺与长生) with tmdb_id=None
+        c.rss_items_repo.upsert_items(
+            feed["id"],
+            "SiteMGTV",
+            [
+                {
+                    "guid_key": "mutex_ep1",
+                    "raw_title": "[剧集]Hotlist Mutex Show S01E01 2026 2160p WEB-DL HDR-ADWeb[热播互斥测试剧 第01集][4.20 GB]",
+                    "enclosure_bytes": int(4.2 * 1024**3),
+                    "tmdb_id": 92001,
+                    "tmdb_kind": "tv",
+                },
+                {
+                    "guid_key": "mgtv_sdr_e01",
+                    "raw_title": "[剧集]Whispers of Time S01E01 2026 2160p MGTV WEB-DL H265 AAC-ADWeb[美顺与长生 第01集][2.24 GB]",
+                    "enclosure_bytes": int(2.24 * 1024**3),
+                    "tmdb_id": None,
+                    "tmdb_kind": "",
+                },
+                {
+                    "guid_key": "mgtv_sdr_e02",
+                    "raw_title": "[剧集]Whispers of Time S01E02 2026 2160p MGTV WEB-DL H265 AAC-ADWeb[美顺与长生 第02集][2.10 GB]",
+                    "enclosure_bytes": int(2.10 * 1024**3),
+                    "tmdb_id": None,
+                    "tmdb_kind": "",
+                },
+            ],
+        )
+
+        # Hotlist is enabled by default -> GET chase-policy reports hotlist_enabled=True & auto_ep1=False
+        pol_get = client.get("/api/wall/chase-policy").json()
+        assert pol_get["hotlist_enabled"] is True
+        assert pol_get["auto_ep1_tv_donghua"] is False
+
+        # Mock TMDB resolver to verify chase-policy update backfills unresolved historical RSS items (only 1 API call for 2 episodes)
+        api_calls: list[str] = []
+        monkeypatch.setattr(c.tmdb_resolver, "get_tmdb_client", lambda: object())
+        orig_resolve = c.tmdb_resolver.resolve_parsed
+
+        def _fake_resolve(parsed, *, allow_api: bool = True):
+            if parsed.title_cn == "美顺与长生":
+                if not allow_api:
+                    return {"confident": False, "tmdb_id": None, "tmdb_kind": "tv"}
+                api_calls.append(parsed.title_cn)
+                c.catalog_repo.upsert(
+                    {
+                        "tmdb_id": 286160,
+                        "tmdb_kind": "tv",
+                        "category": "tv",
+                        "title": "美顺与长生",
+                        "original_title": "美顺与长生",
+                        "year": 2026,
+                        "aliases": ["美顺与长生", "Whispers of Time"],
+                    }
+                )
+                return {"confident": True, "tmdb_id": 286160, "tmdb_kind": "tv", "category": "tv", "title": "美顺与长生"}
+            return orig_resolve(parsed, allow_api=allow_api)
+
+        monkeypatch.setattr(c.tmdb_resolver, "resolve_parsed", _fake_resolve)
+
+        # Attempting to enable auto_ep1_tv_donghua while hotlist is ON must be blocked (forced False)
+        put_res = client.put(
+            "/api/wall/chase-policy",
+            json={
+                "min_resolution": "2160p",
+                "min_tag": "HDR",
+                "exclude_tags": ["DV"],
+                "sdr_fallback": True,
+                "auto_ep1_tv_donghua": True,
+                "auto_anime": True,
+            },
+        )
+        assert put_res.status_code == 200
+        pdata = put_res.json()
+        assert pdata["hotlist_enabled"] is True
+        assert pdata["auto_ep1_tv_donghua"] is False
+        # Ep1 show must NOT have been auto-subscribed while hotlist is active
+        assert c.subs_repo.get(92001, "tv") is None
+        # Both episodes of 美顺与长生 were backfilled via a single deduplicated TMDB API call
+        assert api_calls == ["美顺与长生"]
+        assert c.rss_items_repo.get("mgtv_sdr_e01")["tmdb_id"] == 286160
+        assert c.rss_items_repo.get("mgtv_sdr_e02")["tmdb_id"] == 286160
+
+        wall_tv = client.get("/api/wall?category=tv").json()
+        assert "美顺与长生" in {x["title"] for x in wall_tv["cards"]}
+        assert wall_tv["pending_rss"] == []
+
+        # Turning hotlist OFF allows enabling auto_ep1_tv_donghua; turning hotlist back ON resets it to False
+        assert client.put("/api/wall/hotlist", json={"enabled": False}).status_code == 200
+        put_ep1 = client.put(
+            "/api/wall/chase-policy",
+            json={"min_resolution": "2160p", "min_tag": "HDR", "exclude_tags": ["DV"], "sdr_fallback": True, "auto_ep1_tv_donghua": True},
+        ).json()
+        assert put_ep1["hotlist_enabled"] is False
+        assert put_ep1["auto_ep1_tv_donghua"] is True
+        assert c.subs_repo.get(92001, "tv") is not None
+
+        assert client.put("/api/wall/hotlist", json={"enabled": True}).status_code == 200
+        pol_after = client.get("/api/wall/chase-policy").json()
+        assert pol_after["hotlist_enabled"] is True
+        assert pol_after["auto_ep1_tv_donghua"] is False
+
 
 
 
