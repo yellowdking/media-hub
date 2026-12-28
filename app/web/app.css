@@ -481,7 +481,10 @@ body {
 }
 .switch input:checked + .switch-slider { background: var(--ok); }
 .switch input:checked + .switch-slider::before { transform: translateX(15px); }
-.switch input:disabled + .switch-slider { opacity: 0.38; cursor: not-allowed; }
+.switch input:disabled + .switch-slider { opacity: 0.45; cursor: not-allowed; }
+.switch-row.is-disabled { opacity: 0.45; cursor: not-allowed; }
+.switch-row.is-disabled .switch,
+.switch-row.is-disabled .switch-slider { cursor: not-allowed; }
 
 /* Buttons & Inputs */
 button.btn, .btn {

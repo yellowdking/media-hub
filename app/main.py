@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -165,10 +166,15 @@ def create_app(*, db_path: Path | None = None, start_scheduler: bool = True) -> 
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+        _asset_ver_re = re.compile(r"(/static/(?:app\.css|app\.js|favicon\.svg))\?v=[^\"']+")
+        _index_html = _asset_ver_re.sub(
+            rf"\1?v={APP_VERSION}",
+            (WEB_DIR / "index.html").read_text(encoding="utf-8"),
+        )
 
         @app.get("/", include_in_schema=False)
-        def serve_index() -> FileResponse:
-            return FileResponse(WEB_DIR / "index.html")
+        def serve_index() -> HTMLResponse:
+            return HTMLResponse(_index_html, headers={"Cache-Control": "no-cache"})
 
         @app.get("/favicon.ico", include_in_schema=False)
         def serve_favicon() -> FileResponse:

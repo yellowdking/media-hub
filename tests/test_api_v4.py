@@ -73,8 +73,12 @@ def test_v4_api_end_to_end(tmp_path: Path) -> None:
     with TestClient(app) as client:
         # Health & Overview
         assert client.get("/api/library/health").json()["status"] == "ok"
-        assert client.get("/").status_code == 200
-        assert "media-hub" in client.get("/").text or "首页" in client.get("/").text
+        idx_resp = client.get("/")
+        assert idx_resp.status_code == 200
+        assert "media-hub" in idx_resp.text or "首页" in idx_resp.text
+        assert "no-cache" in idx_resp.headers.get("cache-control", "")
+        assert f"/static/app.js?v={app.version}" in idx_resp.text
+        assert f"/static/app.css?v={app.version}" in idx_resp.text
 
         # RSS create enforces >= 300s interval
         bad_rss = client.post(

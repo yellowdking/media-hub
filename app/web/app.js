@@ -460,8 +460,9 @@ async function openChasePolicyDrawer() {
     ([v, lbl]) => `<span class="pill ${activeSet.has(v) ? "active" : ""}" data-tag="${v}" onclick="toggleChaseExclPill(this)">${lbl}</span>`
   ).join("");
   const hlOn = pol.hotlist_enabled === true;
+  const ep1Tip = "热播榜已启用，关闭后可开启";
   const ep1RowHtml = hlOn
-    ? `<div class="switch-row"><span>剧集首集自动追更 <span class="tag" style="margin-left:4px">热播榜</span></span>${switchHtml('id="cpAutoEp1"', false, "disabled")}</div>`
+    ? `<div class="switch-row is-disabled" title="${ep1Tip}"><span>剧集首集自动追更</span>${switchHtml('id="cpAutoEp1"', false, `disabled title="${ep1Tip}"`)}</div>`
     : `<div class="switch-row"><span>剧集首集自动追更</span>${switchHtml('id="cpAutoEp1"', pol.auto_ep1_tv_donghua === true)}</div>`;
   openDrawer("默认追更规则", `
     <div class="field-lbl" style="margin-bottom:6px">剧集 / 国漫</div>
