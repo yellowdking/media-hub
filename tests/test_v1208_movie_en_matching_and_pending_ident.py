@@ -9,7 +9,8 @@ from typing import Any
 
 from app.domain.parser import parse_torrent_title
 from app.main import create_app
-from app.services.tmdb_resolver import _latin_movie_token_similarity, _norm_movie_no_filler
+from app.services.tmdb_scoring import latin_movie_token_similarity as _latin_movie_token_similarity
+from app.services.tmdb_scoring import norm_movie_no_filler as _norm_movie_no_filler
 
 
 class _FakeTmdbMovie:

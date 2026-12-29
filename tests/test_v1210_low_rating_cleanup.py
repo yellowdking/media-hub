@@ -13,7 +13,7 @@ from app.clients.clouddrive2 import CloudDrive2Client, CloudDrive2Error, _encode
 from app.container import build_container
 from app.db.connection import Database
 from app.main import create_app
-from app.services.cd2_cleanup_service import is_safe_media_delete_path, normalize_media_library_dir
+from app.services.cd2_emby_verifier import is_safe_media_delete_path, normalize_media_library_dir
 
 
 def test_is_safe_media_delete_path_redlines() -> None:

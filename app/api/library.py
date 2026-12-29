@@ -18,7 +18,7 @@ from starlette.background import BackgroundTask
 from app.clients.clouddrive2 import CloudDrive2Client
 from app.clients.emby import EmbyClient
 from app.clients.tmdb import TmdbClient
-from app.services.cd2_cleanup_service import normalize_media_library_dir
+from app.services.cd2_emby_verifier import normalize_media_library_dir
 from app.settings import APP_VERSION
 
 router = APIRouter(prefix="/api/library", tags=["library"])

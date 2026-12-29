@@ -22,11 +22,8 @@ from app.db.repos import (
     TmdbCatalogRepo,
     TmdbMappingsRepo,
 )
-from app.services.cd2_cleanup_service import (
-    Cd2CleanupService,
-    align_emby_dir_to_cloud_dirs,
-    map_local_to_cloud,
-)
+from app.services.cd2_cleanup_service import Cd2CleanupService
+from app.services.cd2_emby_verifier import align_emby_dir_to_cloud_dirs, map_local_to_cloud
 from app.services.tmdb_resolver import TmdbResolver
 
 
