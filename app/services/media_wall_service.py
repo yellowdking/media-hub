@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from app.clients.qbittorrent import QbClientPool
 from app.clients.rss import RssClient
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     EmbyRepo,
     FeedsRepo,
@@ -25,6 +25,7 @@ from app.db.repositories import (
     SubscriptionsRepo,
     TmdbCatalogRepo,
 )
+from app.domain.episode_mapping import map_and_normalize_episode
 from app.domain.models import norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.spec import (
@@ -33,7 +34,6 @@ from app.domain.spec import (
     build_spec_profile,
     check_auto_subscribe_eligibility,
     is_item_eligible_untracked,
-    map_and_normalize_episode,
     normalize_exclude_tags,
     normalize_resolution,
     tag_to_sub_fields,

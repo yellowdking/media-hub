@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.clients.tmdb import TmdbClient
-from app.db.repositories import EmbyRepo, SettingsRepo, TmdbCatalogRepo, TmdbMappingsRepo
+from app.db.repos import EmbyRepo, SettingsRepo, TmdbCatalogRepo, TmdbMappingsRepo
 from app.domain.models import ParsedTorrent, norm_title
 from app.domain.parser import is_valid_title_alias
 

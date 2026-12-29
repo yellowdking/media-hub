@@ -11,12 +11,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app.domain.spec import (
-    evaluate_episode_action,
+from app.domain.episode_mapping import (
     infer_single_season_offset,
     map_and_normalize_episode,
     normalize_tmdb_season_episode,
 )
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

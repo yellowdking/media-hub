@@ -9,16 +9,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.clients.qbittorrent import QbClientPool, is_url_jwt_expired
-from app.db.repositories import DownloadsRepo, PendingIdentRepo, QbRepo, RssRulesRepo, SettingsRepo
+from app.db.repos import DownloadsRepo, PendingIdentRepo, QbRepo, RssRulesRepo, SettingsRepo
 from app.domain.delete_rule_matcher import (
     evaluate_delete_rule_on_torrent,
     sort_matched_torrents,
     validate_delete_rule_payload,
 )
+from app.domain.episode_mapping import map_and_normalize_episode
 from app.domain.models import norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import has_tmdb_tag
-from app.domain.spec import build_spec_profile, map_and_normalize_episode, match_candidate_to_subscription
+from app.domain.spec import build_spec_profile, match_candidate_to_subscription
 from app.domain.target_scope import (
     check_disk_space_ok,
     is_torrent_in_chase_scope,

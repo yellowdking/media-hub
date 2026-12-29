@@ -4,8 +4,8 @@ import posixpath
 import re
 from pathlib import Path
 
+from app.domain.episode_mapping import matches_offset_pattern
 from app.domain.models import RenameRuleConfig
-from app.domain.spec import matches_offset_pattern
 
 _SE_CODE_RE = re.compile(r"^\s*S(\d{1,2})E(\d{1,4})\s*$", re.IGNORECASE)
 

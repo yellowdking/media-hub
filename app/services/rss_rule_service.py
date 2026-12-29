@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from app.clients.qbittorrent import PermanentTorrentError, QbClientPool
 from app.clients.rss import redact_rss_secrets
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     FeedsRepo,
     QbRepo,

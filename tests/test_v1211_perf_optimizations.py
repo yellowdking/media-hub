@@ -10,9 +10,9 @@ import pytest
 
 from app.container import build_container
 from app.db.connection import Database
-from app.db.repositories import EmbyRepo, SettingsRepo
+from app.db.repos import EmbyRepo, SettingsRepo
+from app.domain.episode_mapping import map_episode_with_offset_rules, matches_offset_pattern
 from app.domain.parser import parse_torrent_title
-from app.domain.spec import map_episode_with_offset_rules, matches_offset_pattern
 
 
 def test_offset_rules_correctness_and_speed() -> None:

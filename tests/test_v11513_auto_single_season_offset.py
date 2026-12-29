@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app.domain.spec import extract_s1_hiatus_segments, infer_single_season_offset
+from app.domain.episode_mapping import extract_s1_hiatus_segments, infer_single_season_offset
 from app.main import create_app
 
 

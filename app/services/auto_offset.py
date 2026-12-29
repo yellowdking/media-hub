@@ -6,8 +6,8 @@ import logging
 import threading
 from typing import Any
 
-from app.db.repositories import RenamerRepo
-from app.domain.spec import (
+from app.db.repos import RenamerRepo
+from app.domain.episode_mapping import (
     extract_offset_source_qualifiers,
     infer_single_season_offset,
     map_episode_with_offset_rules,

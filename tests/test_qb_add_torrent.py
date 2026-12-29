@@ -7,7 +7,7 @@ from typing import Any
 
 from app.clients.qbittorrent import QbClientPool, extract_magnet_btih, extract_torrent_info_hashes
 from app.db.connection import Database
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     EmbyRepo,
     QbRepo,

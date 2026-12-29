@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
+from app.domain.episode_mapping import map_episode_with_offset_rules, matches_offset_pattern
 from app.domain.models import RenameRuleConfig
 from app.domain.renamer_logic import plan_qb_torrent_renames
-from app.domain.spec import map_episode_with_offset_rules, matches_offset_pattern
 from app.domain.target_scope import save_chase_targets
 from app.main import create_app
 

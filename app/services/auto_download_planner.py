@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from app.clients.qbittorrent import PermanentTorrentError, QbClientPool, is_url_jwt_expired
 from app.clients.rss import redact_rss_secrets
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     EmbyRepo,
     FeedsRepo,
@@ -25,17 +25,11 @@ from app.db.repositories import (
     SubscriptionsRepo,
     TmdbCatalogRepo,
 )
+from app.domain.episode_mapping import map_and_normalize_episode, map_episode_with_offset_rules
 from app.domain.models import ParsedTorrent, norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import VIDEO_EXTS, extract_tmdb_id_from_text
-from app.domain.spec import (
-    SpecProfile,
-    build_spec_profile,
-    evaluate_episode_action,
-    map_and_normalize_episode,
-    map_episode_with_offset_rules,
-    match_candidate_to_subscription,
-)
+from app.domain.spec import SpecProfile, build_spec_profile, match_candidate_to_subscription
 from app.domain.target_scope import (
     check_disk_space_ok,
     choose_chase_target,
@@ -45,6 +39,7 @@ from app.domain.target_scope import (
     logical_mount_root,
     measure_target_free_bytes,
 )
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.services.auto_offset import ensure_auto_single_season_offset_rule
 from app.services.tmdb_resolver import TmdbResolver
 

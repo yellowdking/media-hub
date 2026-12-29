@@ -7,7 +7,7 @@ from typing import Any
 from app.clients.qbittorrent import QbClientPool
 from app.clients.rss import RssClient
 from app.db.connection import Database
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     EmbyRepo,
     FeedsRepo,

@@ -24,7 +24,7 @@ from app.clients.rss import (
     extract_site_origin,
     redact_rss_secrets,
 )
-from app.db.repositories import (
+from app.db.repos import (
     FeedsRepo,
     RssItemsRepo,
     RssRulesRepo,

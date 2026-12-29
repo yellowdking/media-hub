@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.domain.delete_rule_matcher import validate_delete_rule_payload
-from app.domain.spec import map_and_normalize_episode, normalize_tmdb_season_episode
+from app.domain.episode_mapping import map_and_normalize_episode, normalize_tmdb_season_episode
 from app.main import create_app
 
 

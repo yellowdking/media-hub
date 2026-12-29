@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from app.db.connection import Database
-from app.db.repositories import EmbyRepo, SettingsRepo, TmdbCatalogRepo, TmdbMappingsRepo
+from app.db.repos import EmbyRepo, SettingsRepo, TmdbCatalogRepo, TmdbMappingsRepo
 from app.domain.parser import parse_torrent_title
 from app.services.tmdb_resolver import TmdbResolver, classify_tmdb_category
 

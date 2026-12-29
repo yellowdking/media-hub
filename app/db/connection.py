@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
@@ -14,6 +14,16 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 def utc_now_iso() -> str:
     """Return current UTC ISO-8601 timestamp string."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    """Convert a list of SQLite Row objects into plain dicts."""
+    return [dict(r) for r in rows]
+
+
+def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    """Convert an optional SQLite Row into a plain dict."""
+    return dict(row) if row is not None else None
 
 
 class Database:

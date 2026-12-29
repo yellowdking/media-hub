@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from app.domain.parser import parse_torrent_title
-from app.domain.spec import build_spec_profile, evaluate_episode_action
+from app.domain.spec import build_spec_profile
 from app.domain.target_scope import check_disk_space_ok, save_chase_targets
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

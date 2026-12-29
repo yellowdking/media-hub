@@ -29,7 +29,7 @@ from app.clients.douban import (
 )
 from app.clients.tmdb import TmdbClient
 from app.db.connection import utc_now_iso
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     EmbyRepo,
     LowRatingAlertsRepo,

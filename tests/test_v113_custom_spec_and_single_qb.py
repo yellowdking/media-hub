@@ -16,7 +16,6 @@ from app.domain.parser import parse_torrent_title
 from app.domain.spec import (
     build_spec_profile,
     check_auto_subscribe_eligibility,
-    evaluate_episode_action,
     match_candidate_to_subscription,
     score_spec,
 )
@@ -26,6 +25,7 @@ from app.domain.target_scope import (
     measure_target_free_bytes,
     save_chase_targets,
 )
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

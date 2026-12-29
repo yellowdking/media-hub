@@ -12,7 +12,7 @@ import httpx
 from app.clients.douban import DoubanClient
 from app.clients.mteam_search import resolve_mteam_download_url
 from app.domain.parser import parse_torrent_title
-from app.domain.spec import evaluate_episode_action
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

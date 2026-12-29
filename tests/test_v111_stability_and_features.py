@@ -11,10 +11,12 @@ from fastapi.testclient import TestClient
 
 from app.clients import qbittorrent as qb_mod
 from app.clients.qbittorrent import QbClientPool
+from app.domain.episode_mapping import map_episode_with_offset_rules
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import compute_new_foldername
-from app.domain.spec import build_spec_profile, evaluate_episode_action, map_episode_with_offset_rules
+from app.domain.spec import build_spec_profile
 from app.domain.target_scope import check_disk_space_ok, save_chase_targets
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

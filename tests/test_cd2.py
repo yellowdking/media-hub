@@ -13,7 +13,7 @@ from app.clients.clouddrive2 import (
     parse_grpc_web_response,
 )
 from app.db.connection import Database
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     EmbyRepo,
     QbRepo,

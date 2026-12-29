@@ -11,11 +11,11 @@ from typing import Any
 
 from app.clients.clouddrive2 import CloudDrive2Client
 from app.clients.qbittorrent import QbClientPool
-from app.db.repositories import DownloadsRepo, EmbyRepo, QbRepo, RenamerRepo, SettingsRepo
+from app.db.repos import DownloadsRepo, EmbyRepo, QbRepo, RenamerRepo, SettingsRepo
+from app.domain.episode_mapping import map_episode_with_offset_rules
 from app.domain.models import norm_title
 from app.domain.parser import parse_torrent_title
 from app.domain.renamer_logic import VIDEO_EXTS
-from app.domain.spec import map_episode_with_offset_rules
 from app.domain.target_scope import is_torrent_in_chase_scope, list_chase_targets
 
 logger = logging.getLogger(__name__)

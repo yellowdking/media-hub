@@ -18,8 +18,8 @@ from app.clients.emby import EmbyClient
 from app.clients.qbittorrent import PermanentTorrentError, QbClientPool, download_torrent_bytes
 from app.domain.delete_rule_matcher import evaluate_delete_rule_on_torrent
 from app.domain.parser import parse_torrent_title
-from app.domain.spec import evaluate_episode_action
 from app.domain.target_scope import save_chase_targets
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

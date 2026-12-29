@@ -11,8 +11,9 @@ from unittest.mock import MagicMock
 
 from app.clients.qbittorrent import is_url_jwt_expired
 from app.domain.parser import parse_torrent_title
-from app.domain.spec import build_spec_profile, evaluate_episode_action
+from app.domain.spec import build_spec_profile
 from app.domain.target_scope import save_chase_targets
+from app.domain.upgrade_policy import evaluate_episode_action
 from app.main import create_app
 
 

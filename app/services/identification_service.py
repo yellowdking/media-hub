@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import quote
 
 from app.clients.qbittorrent import QbClientPool
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     PendingIdentRepo,
     QbRepo,
@@ -19,6 +19,7 @@ from app.db.repositories import (
     SubscriptionsRepo,
     TmdbCatalogRepo,
 )
+from app.domain.episode_mapping import map_episode_with_offset_rules
 from app.domain.models import ParsedTorrent, norm_title
 from app.domain.parser import is_valid_title_alias, parse_torrent_title
 from app.domain.renamer_logic import (
@@ -28,7 +29,7 @@ from app.domain.renamer_logic import (
     append_tmdb_tag_to_folder,
     strip_tmdb_tag,
 )
-from app.domain.spec import build_spec_profile, map_episode_with_offset_rules
+from app.domain.spec import build_spec_profile
 from app.services.auto_offset import ensure_auto_single_season_offset_rule
 from app.services.tmdb_resolver import TmdbResolver
 

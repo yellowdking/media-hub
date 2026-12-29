@@ -1,15 +1,15 @@
 """Poster-wall SpecProfile, auto-subscribe eligibility, SDR fallback, and episode offset mapping tests."""
 
+from app.domain.episode_mapping import map_episode_with_offset_rules
 from app.domain.parser import parse_torrent_title
 from app.domain.spec import (
     build_emby_auto_subscription_spec,
     build_spec_profile,
     check_auto_subscribe_eligibility,
-    evaluate_episode_action,
     is_item_eligible_untracked,
-    map_episode_with_offset_rules,
     match_candidate_to_subscription,
 )
+from app.domain.upgrade_policy import evaluate_episode_action
 
 
 def test_auto_subscribe_tv_ep1_4k_hdr_vs_dv_and_sdr() -> None:

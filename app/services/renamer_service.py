@@ -11,13 +11,18 @@ from pathlib import Path
 from typing import Any
 
 from app.clients.qbittorrent import QbClientPool
-from app.db.repositories import (
+from app.db.repos import (
     DownloadsRepo,
     QbRepo,
     RenamerRepo,
     RssItemsRepo,
     SettingsRepo,
     TmdbMappingsRepo,
+)
+from app.domain.episode_mapping import (
+    matches_offset_pattern,
+    matches_offset_qualifiers,
+    normalize_tmdb_season_episode,
 )
 from app.domain.models import ParsedTorrent, RenameRuleConfig, norm_title
 from app.domain.parser import parse_torrent_title
@@ -35,7 +40,6 @@ from app.domain.renamer_logic import (
     plan_tmdb_tag_renames,
     strip_tmdb_tag,
 )
-from app.domain.spec import matches_offset_pattern, matches_offset_qualifiers, normalize_tmdb_season_episode
 from app.domain.target_scope import is_client_in_chase_scope, is_torrent_in_chase_scope, list_chase_targets
 from app.services.auto_offset import ensure_auto_single_season_offset_rule
 from app.services.tmdb_resolver import TmdbResolver, is_same_show_dub_variant

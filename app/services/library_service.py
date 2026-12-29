@@ -10,10 +10,11 @@ from typing import Any
 
 from app.clients.emby import EmbyClient
 from app.db.connection import utc_now_iso
-from app.db.repositories import EmbyRepo, GapIgnoresRepo, GapScanRecordsRepo, SettingsRepo, TmdbCatalogRepo
+from app.db.repos import EmbyRepo, GapIgnoresRepo, GapScanRecordsRepo, SettingsRepo, TmdbCatalogRepo
+from app.domain.episode_mapping import map_episode_with_offset_rules
 from app.domain.models import norm_title
 from app.domain.parser import parse_torrent_title
-from app.domain.spec import map_episode_with_offset_rules, score_spec
+from app.domain.spec import score_spec
 from app.services.tmdb_resolver import TmdbResolver, classify_tmdb_category
 
 logger = logging.getLogger(__name__)
