@@ -170,7 +170,7 @@ def create_app(*, db_path: Path | None = None, start_scheduler: bool = True) -> 
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
-        _asset_ver_re = re.compile(r"(/static/(?:app\.css|app\.js|favicon\.svg))\?v=[^\"']+")
+        _asset_ver_re = re.compile(r"(/static/(?:app\.css|favicon\.svg|js/[A-Za-z0-9_.-]+\.js))\?v=[^\"']+")
         _index_html = _asset_ver_re.sub(
             rf"\1?v={APP_VERSION}",
             (WEB_DIR / "index.html").read_text(encoding="utf-8"),

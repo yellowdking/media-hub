@@ -20,6 +20,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest ruff
       - run: ruff check app tests
+      - run: |
+          for f in app/web/js/*.js; do
+            node --check "$f"
+          done
       - run: pytest -q
 
   docker-publish:

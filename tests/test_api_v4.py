@@ -77,7 +77,18 @@ def test_v4_api_end_to_end(tmp_path: Path) -> None:
         assert idx_resp.status_code == 200
         assert "media-hub" in idx_resp.text or "首页" in idx_resp.text
         assert "no-cache" in idx_resp.headers.get("cache-control", "")
-        assert f"/static/app.js?v={app.version}" in idx_resp.text
+        for js_name in (
+            "core.js",
+            "wall.js",
+            "detail.js",
+            "identify.js",
+            "rss.js",
+            "downloader_rules.js",
+            "downloader_ops.js",
+            "library.js",
+        ):
+            assert f"/static/js/{js_name}?v={app.version}" in idx_resp.text
+            assert client.get(f"/static/js/{js_name}").status_code == 200
         assert f"/static/app.css?v={app.version}" in idx_resp.text
 
         # RSS create enforces >= 300s interval
