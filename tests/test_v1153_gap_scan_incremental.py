@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -233,17 +234,19 @@ def test_gap_report_demotes_deleted_completed_show_and_avoids_specials_loop(tmp_
     assert 81002 in fake_tmdb.calls
     assert c.gap_records_repo.get_all_map()[81002]["state"] == "completed"
 
-    # Delete S01E02 from Show 81001 in Emby -> gap report detects missing and demotes state back to 'missing'
+    # Delete S01E02 from Show 81001 in Emby -> gap report detects missing without mutating DB on GET,
+    # and the next normal scan detects the missing episode and updates state back to 'missing'
     eps_deleted = [e for e in eps if not (e["emby_series_id"] == "s1" and e["episode"] == 2)]
     c.emby_repo.replace_snapshot(series, eps_deleted)
     rep = c.library_service.get_gap_report(library_codes=["cnshow"], only_missing=True)
     assert any(it["tmdb_id"] == 81001 and it["missing_count"] == 1 for it in rep["items"])
-    assert c.gap_records_repo.get_all_map()[81001]["state"] == "missing"
+    assert c.gap_records_repo.get_all_map()[81001]["state"] == "completed"
 
-    # Next normal scan MUST re-scan 81001 since it was demoted to missing
+    # Next normal scan MUST re-scan 81001 since Emby now has missing episodes
     fake_tmdb.calls.clear()
     c.library_service.scan_missing_episodes(library_codes=["cnshow"], force_refresh=False)
     assert 81001 in fake_tmdb.calls
+    assert c.gap_records_repo.get_all_map()[81001]["state"] == "missing"
 
 
 def test_prime_scan_and_dormant_returning_series_cache_api(tmp_path: Path, monkeypatch) -> None:
@@ -296,3 +299,153 @@ def test_prime_scan_and_dormant_returning_series_cache_api(tmp_path: Path, monke
         body = trig.json()
         assert body["started"] is True
         assert body["scan_progress"]["running"] is True
+
+
+
+def test_gap_report_excludes_wrong_tmdb_id_even_with_higher_quality(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "gap_tmdb_guard.db", start_scheduler=False)
+    c = app.state.container
+    c.catalog_repo.upsert(
+        {
+            "tmdb_id": 44,
+            "tmdb_kind": "tv",
+            "title": "同名剧",
+            "status": "Returning Series",
+            "aired_episodes": [
+                {"season": 1, "episode": 1, "air_date": "2025-01-01"},
+                {"season": 1, "episode": 2, "air_date": "2025-01-08"},
+            ],
+        }
+    )
+    c.emby_repo.replace_snapshot(
+        [_emby_show("s44", 44, "同名剧", status="Continuing", ep_count=1)],
+        _emby_eps("s44", [(1, 1)]),
+    )
+    feed = c.feeds_repo.create(name="PT", url="https://pt.example.com/rss")
+    c.rss_items_repo.upsert_items(
+        int(feed["id"]),
+        "PT",
+        [
+            {
+                "guid_key": "gk_wrong_2160",
+                "raw_title": "同名剧 S01E02 2025 2160p WEB-DL HDR-TeamA",
+                "enclosure_bytes": 5_000_000_000,
+                "tmdb_id": 77,
+                "tmdb_kind": "tv",
+            },
+            {
+                "guid_key": "gk_right_720",
+                "raw_title": "同名剧 S01E02 2025 720p WEB-DL-TeamB",
+                "enclosure_bytes": 1_000_000_000,
+                "tmdb_id": 44,
+                "tmdb_kind": "tv",
+            },
+        ],
+    )
+    rep = c.library_service.get_gap_report(library_codes=["cnshow"], rss_items=c.rss_items_repo.list(limit=100))
+    assert len(rep["items"]) == 1
+    assert rep["items"][0]["rss_matches"][0]["guid_key"] == "gk_right_720"
+
+    # When only conflicting TMDB 77 exists -> no match
+    c.rss_items_repo.delete_by_guid_keys(["gk_right_720"])
+    rep2 = c.library_service.get_gap_report(library_codes=["cnshow"], rss_items=c.rss_items_repo.list(limit=100))
+    assert rep2["items"][0]["rss_matches"] == []
+
+
+def test_emby_pagination_rejects_incomplete_or_duplicate_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.clients.emby import EmbyClient
+
+    client = EmbyClient("http://127.0.0.1:8096", "key")
+
+    # Early short page contradicting TotalRecordCount
+    monkeypatch.setattr(
+        client,
+        "_request_json",
+        lambda _cli, _path, _params: {
+            "Items": [{"Id": "ep1", "SeriesId": "s1", "ParentIndexNumber": 1, "IndexNumber": 1, "Path": "/a/S01E01.strm"}],
+            "TotalRecordCount": 2,
+        },
+    )
+    with pytest.raises(RuntimeError, match="截断"):
+        client.list_all_episodes_paginated(page_size=2)
+
+    # Repeated duplicate page
+    monkeypatch.setattr(
+        client,
+        "_request_json",
+        lambda _cli, _path, _params: {
+            "Items": [
+                {"Id": "ep1", "SeriesId": "s1", "ParentIndexNumber": 1, "IndexNumber": 1, "Path": "/a/S01E01.strm"},
+                {"Id": "ep2", "SeriesId": "s1", "ParentIndexNumber": 1, "IndexNumber": 2, "Path": "/a/S01E02.strm"},
+            ],
+            "TotalRecordCount": 4,
+        },
+    )
+    with pytest.raises(RuntimeError, match="重复页"):
+        client.list_all_episodes_paginated(page_size=2)
+
+
+def test_movie_completion_ignores_dry_run_and_same_id_tv_series(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "movie_comp.db", start_scheduler=False)
+    c = app.state.container
+    for mid, title in ((901, "观察电影"), (902, "同号电影"), (903, "未下电影"), (904, "真完成电影")):
+        c.subs_repo.upsert({"tmdb_id": mid, "tmdb_kind": "movie", "category": "movie", "title": title, "status": "active"})
+    c.downloads_repo.create(
+        {"tmdb_id": 901, "tmdb_kind": "movie", "title": "观察电影", "season": 1, "episodes": [0], "raw_title": "M901", "status": "dry_run"}
+    )
+    c.emby_repo.replace_snapshot([_emby_show("tv902", 902, "同号剧集", status="Continuing", ep_count=5)], [])
+    c.downloads_repo.create(
+        {"tmdb_id": 904, "tmdb_kind": "movie", "title": "真完成电影", "season": 1, "episodes": [0], "raw_title": "M904", "status": "completed"}
+    )
+
+    c.wall_service.sync_subscription_completion_states(refresh_tmdb=False)
+    assert c.subs_repo.get(901, "movie")["status"] == "active"
+    assert c.subs_repo.get(902, "movie")["status"] == "active"
+    assert c.subs_repo.get(903, "movie")["status"] == "active"
+    assert c.subs_repo.get(904, "movie")["status"] == "completed"
+
+
+def test_readonly_get_endpoints_and_scan_terminal_states_and_pagination(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "ro_pag.db", start_scheduler=False)
+    c = app.state.container
+
+    # Scan without TMDB key records explicit error terminal state
+    res_err = c.library_service.scan_missing_episodes(library_codes=["cnshow"])
+    assert res_err["status"] == "error"
+    assert c.library_service.scan_progress["status"] == "error"
+    assert "TMDB" in c.library_service.scan_progress["error"]
+
+    # Pagination reaches every item without drop or overlap
+    series = []
+    eps = []
+    for i in range(1, 8):
+        tid = 9500 + i
+        c.catalog_repo.upsert(
+            {
+                "tmdb_id": tid,
+                "tmdb_kind": "tv",
+                "title": f"分页剧{i}",
+                "status": "Returning Series",
+                "aired_episodes": [
+                    {"season": 1, "episode": 1, "air_date": "2025-01-01"},
+                    {"season": 1, "episode": 2, "air_date": "2025-01-08"},
+                ],
+            }
+        )
+        series.append(_emby_show(f"sp{i}", tid, f"分页剧{i}", status="Continuing", ep_count=1))
+        eps.extend(_emby_eps(f"sp{i}", [(1, 1)]))
+    c.emby_repo.replace_snapshot(series, eps)
+
+    with TestClient(app) as client:
+        p1 = client.get("/api/library/gaps/report?library_codes=cnshow&limit=3&offset=0").json()
+        p2 = client.get("/api/library/gaps/report?library_codes=cnshow&limit=3&offset=3").json()
+        p3 = client.get("/api/library/gaps/report?library_codes=cnshow&limit=3&offset=6").json()
+        assert p1["total_items"] == 7 and p1["has_more"] is True
+        assert p3["has_more"] is False
+        seen = [x["tmdb_id"] for x in (*p1["items"], *p2["items"], *p3["items"])]
+        assert len(seen) == 7 and len(set(seen)) == 7
+        # GET endpoints must not create gap_scan_records or subscriptions
+        assert c.gap_records_repo.get_all_map() == {}
+        assert client.get("/api/wall").status_code == 200
+        assert client.get("/api/wall/following").status_code == 200
+        assert c.subs_repo.list() == []

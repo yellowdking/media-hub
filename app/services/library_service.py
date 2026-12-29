@@ -157,6 +157,8 @@ class LibraryService:
         self._scan_lock = threading.Lock()
         self.scan_progress: dict[str, Any] = {
             "running": False,
+            "status": "idle",
+            "error": "",
             "total": 0,
             "candidates_total": 0,
             "done": 0,
@@ -174,6 +176,8 @@ class LibraryService:
             return False
         self.scan_progress = {
             "running": True,
+            "status": "running",
+            "error": "",
             "total": 0,
             "candidates_total": 0,
             "done": 0,
@@ -234,13 +238,19 @@ class LibraryService:
                 logger.warning("读取 Emby 媒体库列表失败: %s", exc)
 
             raw_series = emby.list_series()
-            prev_series_count = len(self.emby_repo.list_series())
+            prev_series = self.emby_repo.list_series()
+            prev_series_count = len(prev_series)
+            prev_episode_count = sum(int(r.get("episode_count") or 0) for r in prev_series)
             if not force and prev_series_count >= 10 and len(raw_series) < max(1, int(prev_series_count * 0.2)):
                 raise RuntimeError(
                     f"Emby 返回剧集数异常骤降 ({prev_series_count} -> {len(raw_series)})，已熔断保护本地快照"
                 )
 
             raw_episodes = emby.list_all_episodes_paginated()
+            if not force and prev_episode_count >= 50 and len(raw_episodes) < max(1, int(prev_episode_count * 0.2)):
+                raise RuntimeError(
+                    f"Emby 返回分集数异常骤降 ({prev_episode_count} -> {len(raw_episodes)})，已熔断保护本地快照"
+                )
             ep_counts: dict[str, int] = {}
             for ep in raw_episodes:
                 sid = ep["emby_series_id"]
@@ -307,13 +317,41 @@ class LibraryService:
         try:
             tmdb = self.tmdb_resolver.get_tmdb_client()
             if tmdb is None:
-                return {"status": "error", "error": "未配置 TMDB API Key"}
+                self.scan_progress.update(
+                    {
+                        "running": False,
+                        "status": "error",
+                        "error": "未配置 TMDB API Key",
+                        "current": "",
+                    }
+                )
+                return {
+                    "status": "error",
+                    "error": "未配置 TMDB API Key",
+                    "scan_progress": dict(self.scan_progress),
+                }
 
             gap_cfg = self.settings_repo.get("gap_check")
             raw_libs = library_codes if library_codes is not None else list(gap_cfg.get("libraries") or [])
             target_libs = [str(x).strip() for x in raw_libs if str(x).strip()]
             if not target_libs:
-                return {"status": "skipped", "reason": "未选择媒体库", "total": 0, "synced": 0}
+                self.scan_progress.update(
+                    {
+                        "running": False,
+                        "status": "skipped",
+                        "error": "未选择媒体库",
+                        "current": "",
+                        "total": 0,
+                        "done": 0,
+                    }
+                )
+                return {
+                    "status": "skipped",
+                    "reason": "未选择媒体库",
+                    "total": 0,
+                    "synced": 0,
+                    "scan_progress": dict(self.scan_progress),
+                }
             rows = self.emby_repo.list_series(library_codes=target_libs, status=status_filter)
 
             unique_shows: dict[int, dict[str, Any]] = {}
@@ -539,8 +577,12 @@ class LibraryService:
             if synced > 0:
                 self.tmdb_resolver.refresh_indexes()
             done_at = utc_now_iso()
+            final_status = "partial" if errors > 0 else "ok"
+            final_err = f"有 {errors} 部剧集核对失败" if errors > 0 else ""
             self.scan_progress = {
                 "running": False,
+                "status": final_status,
+                "error": final_err,
                 "total": total,
                 "candidates_total": candidates_total,
                 "done": total,
@@ -553,7 +595,8 @@ class LibraryService:
                 "last_completed_at": done_at,
             }
             return {
-                "status": "ok",
+                "status": final_status,
+                "error": final_err,
                 "total": total,
                 "candidates_total": candidates_total,
                 "synced": synced,
@@ -564,6 +607,16 @@ class LibraryService:
                 "errors": errors,
                 "scan_progress": dict(self.scan_progress),
             }
+        except Exception as exc:
+            self.scan_progress.update(
+                {
+                    "running": False,
+                    "status": "error",
+                    "error": str(exc)[:240],
+                    "current": "",
+                }
+            )
+            raise
         finally:
             self.scan_progress["running"] = False
             self._scan_lock.release()
@@ -581,6 +634,8 @@ class LibraryService:
         include_ignored: bool = False,
         search: str = "",
         rss_items: list[dict[str, Any]] | None = None,
+        limit: int = 300,
+        offset: int = 0,
     ) -> dict[str, Any]:
         gap_cfg = self.settings_repo.get("gap_check")
         if library_codes is not None and len(library_codes) == 0:
@@ -633,6 +688,9 @@ class LibraryService:
             tier, score, label = score_spec(p)
             raw_s = p.season or 1
             e_tid = entry.get("tmdb_id")
+            e_tkind = str(entry.get("tmdb_kind") or ("movie" if p.media_type == "movie" else "tv"))
+            if e_tkind == "movie":
+                continue
             info = {
                 "guid_key": entry["guid_key"],
                 "feed_name": entry.get("feed_name", ""),
@@ -642,6 +700,9 @@ class LibraryService:
                 "score": score,
                 "size_gb": p.size_gb,
                 "per_episode_gb": p.per_episode_gb,
+                "tmdb_id": int(e_tid) if e_tid else None,
+                "tmdb_kind": e_tkind,
+                "year": p.year,
             }
             if p.is_complete_pack and not p.episodes:
                 ms, _ = map_episode_with_offset_rules(
@@ -771,12 +832,40 @@ class LibraryService:
                     for nk in norm_names:
                         for ep_k in (m_ep["episode"], -1):
                             for hit in rss_index_title.get((nk, m_ep["season"], ep_k), []):
-                                if hit["guid_key"] not in seen_g:
-                                    seen_g.add(hit["guid_key"])
-                                    cands.append(hit)
+                                if hit["guid_key"] in seen_g:
+                                    continue
+                                hit_tid = hit.get("tmdb_id")
+                                if tid is not None and hit_tid is not None and int(hit_tid) != int(tid):
+                                    continue
+                                if hit_tid is None and show.get("year") and hit.get("year"):
+                                    if abs(int(show["year"]) - int(hit["year"])) > 1:
+                                        continue
+                                seen_g.add(hit["guid_key"])
+                                cands.append(hit)
                     if cands:
-                        cands.sort(key=lambda x: (x["tier"], x["score"], x["per_episode_gb"]), reverse=True)
-                        rss_matches.append({"code": m_ep["code"], **cands[0]})
+                        cands.sort(
+                            key=lambda x: (
+                                int(tid is not None and x.get("tmdb_id") is not None and int(x["tmdb_id"]) == int(tid)),
+                                x["tier"],
+                                x["score"],
+                                x["per_episode_gb"],
+                            ),
+                            reverse=True,
+                        )
+                        best_hit = cands[0]
+                        rss_matches.append(
+                            {
+                                "code": m_ep["code"],
+                                "guid_key": best_hit["guid_key"],
+                                "feed_name": best_hit["feed_name"],
+                                "raw_title": best_hit["raw_title"],
+                                "label": best_hit["label"],
+                                "tier": best_hit["tier"],
+                                "score": best_hit["score"],
+                                "size_gb": best_hit["size_gb"],
+                                "per_episode_gb": best_hit["per_episode_gb"],
+                            }
+                        )
 
             if rss_matches:
                 rss_available_shows += 1
@@ -811,10 +900,10 @@ class LibraryService:
                 }
             )
 
-        if report_upserts and self.gap_records_repo:
-            self.gap_records_repo.upsert_many(report_upserts)
-
-        items.sort(key=lambda x: (not x["is_ignored"], len(x["rss_matches"]) > 0, x["missing_count"], x["emby_count"]), reverse=True)
+        items.sort(
+            key=lambda x: (not x["is_ignored"], len(x["rss_matches"]) > 0, x["missing_count"], x["emby_count"], x["show_key"]),
+            reverse=True,
+        )
         libs = self.emby_repo.library_counts()
         if not libs:
             emby = self.get_emby_client()
@@ -842,6 +931,9 @@ class LibraryService:
                             )
                 except Exception as exc:
                     logger.debug("读取 Emby 媒体库列表失败: %s", exc)
+        eff_limit = max(1, min(int(limit), 500))
+        eff_offset = max(0, int(offset))
+        paged_items = items[eff_offset : eff_offset + eff_limit]
         return {
             "summary": {
                 "total_shows": len(grouped_shows),
@@ -854,5 +946,9 @@ class LibraryService:
             },
             "libraries": libs,
             "scan_progress": dict(self.scan_progress),
-            "items": items[:300],
+            "total_items": len(items),
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + len(paged_items)) < len(items),
+            "items": paged_items,
         }

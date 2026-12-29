@@ -704,27 +704,34 @@ class Cd2CleanupService:
         *,
         tmdb_kind: str = "tv",
         emby_path: str = "",
+        emby_series_id: str = "",
         media_library_dir: str = "",
         allow_live_emby: bool = False,
+        emby_by_tmdb: dict[int, dict[str, Any]] | None = None,
+        cfg: dict[str, Any] | None = None,
     ) -> tuple[str, str, str]:
         """Map a show's Emby series path to its validated CloudDrive2 media directory path."""
-        cfg = self.settings_repo.get("clouddrive2")
-        norm_root = normalize_media_library_dir(media_library_dir or str(cfg.get("media_library_dir") or ""))
-        emby_sid = ""
+        eff_cfg = cfg if cfg is not None else self.settings_repo.get("clouddrive2")
+        norm_root = normalize_media_library_dir(media_library_dir or str(eff_cfg.get("media_library_dir") or ""))
+        emby_sid = (emby_series_id or "").strip()
         resolved_emby = (emby_path or "").strip()
 
-        if not resolved_emby and self.emby_repo is not None:
-            for row in self.emby_repo.list_series():
-                if row.get("tmdb_id") is not None and int(row["tmdb_id"]) == int(tmdb_id):
+        if emby_by_tmdb is not None:
+            row = emby_by_tmdb.get(int(tmdb_id))
+            if row is not None:
+                if not emby_sid:
                     emby_sid = str(row.get("emby_series_id") or "")
+                if not resolved_emby:
                     resolved_emby = str(row.get("path") or "").strip()
-                    if resolved_emby:
-                        break
-        elif resolved_emby and self.emby_repo is not None:
+        elif self.emby_repo is not None and (not resolved_emby or not emby_sid):
             for row in self.emby_repo.list_series():
                 if row.get("tmdb_id") is not None and int(row["tmdb_id"]) == int(tmdb_id):
-                    emby_sid = str(row.get("emby_series_id") or "")
-                    break
+                    if not emby_sid:
+                        emby_sid = str(row.get("emby_series_id") or "")
+                    if not resolved_emby:
+                        resolved_emby = str(row.get("path") or "").strip()
+                    if resolved_emby and emby_sid:
+                        break
 
         if not resolved_emby and allow_live_emby and self.library_service is not None:
             try:
@@ -766,6 +773,57 @@ class Cd2CleanupService:
         )
         return emby_sid, resolved_emby, (safe_or_err if ok else "")
 
+    def _match_low_rating_torrent(
+        self,
+        t_name: str,
+        dl_rec: dict[str, Any] | None,
+        tid: int,
+        tkind: str,
+    ) -> tuple[bool, str]:
+        """Strictly verify torrent identity by (tmdb_kind, tmdb_id); never override a conflicting record."""
+        if dl_rec is not None and dl_rec.get("tmdb_id") is not None:
+            rec_tid = int(dl_rec["tmdb_id"])
+            rec_kind = str(dl_rec.get("tmdb_kind") or "tv")
+            if rec_tid == tid and rec_kind == tkind:
+                return True, "download_record"
+            return False, "record_conflict"
+
+        if not t_name:
+            return False, "empty_name"
+
+        parsed = parse_torrent_title(t_name)
+        if parsed.media_type == "movie":
+            parsed_kind = "movie"
+        elif (
+            parsed.media_type in ("tv", "anime", "donghua", "variety", "doc")
+            or parsed.season is not None
+            or bool(parsed.episodes)
+            or bool(parsed.is_complete_pack)
+        ):
+            parsed_kind = "tv"
+        else:
+            parsed_kind = ""
+
+        tag_m = _TMDB_TAG_ID_RE.search(t_name)
+        if tag_m:
+            if int(tag_m.group(1)) != tid:
+                return False, "tag_id_mismatch"
+            if parsed_kind and parsed_kind == tkind:
+                return True, "tmdb_tag"
+            return False, "tag_kind_uncertain"
+
+        if self.tmdb_resolver is not None:
+            res = self.tmdb_resolver.resolve_parsed(parsed, allow_api=False)
+            if (
+                res.get("confident")
+                and res.get("tmdb_id")
+                and int(res["tmdb_id"]) == tid
+                and str(res.get("tmdb_kind") or "tv") == tkind
+                and (not parsed_kind or parsed_kind == tkind)
+            ):
+                return True, "resolver"
+        return False, "unmatched"
+
     def delete_low_rating_media(
         self,
         tmdb_id: int,
@@ -773,6 +831,9 @@ class Cd2CleanupService:
         *,
         delete_cloud: bool = True,
         delete_qb: bool | None = None,
+        delete_qb_files: bool = True,
+        skip_qb: bool = False,
+        skip_cloud: bool = False,
         subs_repo: Any = None,
         pending_ident_repo: Any = None,
         catalog_repo: Any = None,
@@ -783,7 +844,13 @@ class Cd2CleanupService:
         tid = int(tmdb_id)
         tkind = str(tmdb_kind or "tv")
         cfg = self.settings_repo.get("clouddrive2")
-        eff_delete_qb = bool(cfg.get("low_rating_delete_qb", True)) if delete_qb is None else bool(delete_qb)
+        if delete_qb is None:
+            eff_delete_qb = bool(cfg.get("low_rating_delete_qb", True)) if delete_cloud else False
+        else:
+            eff_delete_qb = bool(delete_qb)
+        if skip_qb:
+            eff_delete_qb = False
+        eff_delete_cloud = bool(delete_cloud) and not skip_cloud
         norm_root = normalize_media_library_dir(str(cfg.get("media_library_dir") or ""))
 
         # 1. Mark subscription ignored so hotlist/auto-sub will never re-enroll it
@@ -807,7 +874,9 @@ class Cd2CleanupService:
 
         errors: list[str] = []
         qb_deleted = 0
+        qb_skipped = 0
         qb_errors: list[str] = []
+        qb_status = "skipped"
 
         # 2. Delete active/seeding chase torrents in qBittorrent for this show
         if eff_delete_qb:
@@ -827,31 +896,13 @@ class Cd2CleanupService:
                     if not t_hash:
                         continue
                     dl_rec = self.downloads_repo.find_by_hash(t_hash)
-                    matched = False
-                    if (
-                        dl_rec is not None
-                        and dl_rec.get("tmdb_id") is not None
-                        and int(dl_rec["tmdb_id"]) == tid
-                        and str(dl_rec.get("tmdb_kind") or "tv") == tkind
-                    ):
-                        matched = True
-                    else:
-                        tag_m = _TMDB_TAG_ID_RE.search(t_name)
-                        if tag_m:
-                            matched = int(tag_m.group(1)) == tid
-                        elif self.tmdb_resolver is not None and t_name:
-                            res = self.tmdb_resolver.resolve_parsed(parse_torrent_title(t_name), allow_api=False)
-                            if (
-                                res.get("confident")
-                                and res.get("tmdb_id")
-                                and int(res["tmdb_id"]) == tid
-                                and str(res.get("tmdb_kind") or "tv") == tkind
-                            ):
-                                matched = True
+                    matched, reason = self._match_low_rating_torrent(t_name, dl_rec, tid, tkind)
                     if not matched:
+                        if reason in ("record_conflict", "tag_kind_uncertain"):
+                            qb_skipped += 1
                         continue
                     try:
-                        self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=True)
+                        self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=bool(delete_qb_files))
                         self.qb_repo.delete_seeding_state(f"{cname}:{t_hash}")
                         if dl_rec is not None:
                             self.downloads_repo.update(
@@ -864,12 +915,13 @@ class Cd2CleanupService:
                     except Exception as exc:
                         qb_errors.append(f"{cname}/{t_name[:40]}: {exc}")
             errors.extend(qb_errors)
+            qb_status = "failed" if qb_errors else "done"
 
         # 3. Delete cloud media directory via CloudDrive2 (recycle bin only)
         cloud_status = "skipped"
         cloud_error = ""
         final_cloud_path = ""
-        if delete_cloud:
+        if eff_delete_cloud:
             emby_sid, emby_path, resolved_cloud = self.resolve_media_cloud_path(
                 tid,
                 tmdb_kind=tkind,
@@ -938,7 +990,9 @@ class Cd2CleanupService:
             "tmdb_id": tid,
             "tmdb_kind": tkind,
             "subscription_ignored": True,
+            "qb_status": qb_status,
             "qb_deleted": qb_deleted,
+            "qb_skipped": qb_skipped,
             "qb_errors": qb_errors,
             "cloud_status": cloud_status,
             "cloud_path": final_cloud_path,
@@ -1366,7 +1420,12 @@ class Cd2CleanupService:
                     }
                 )
 
-        self.last_error = ""
+        item_errors = [
+            f"{it.get('name', '')[:40]}: {it.get('detail') or '删除失败'}"
+            for it in items
+            if it.get("status") == "error"
+        ]
+        self.last_error = "; ".join(item_errors)[:240] if item_errors else ""
         return {
             "enabled": True,
             "dry_run": dry_run,
@@ -1375,5 +1434,7 @@ class Cd2CleanupService:
             "checked": checked,
             "verified": verified,
             "deleted": deleted,
+            "failed": len(item_errors),
+            "errors": item_errors,
             "items": items,
         }

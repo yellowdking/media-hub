@@ -361,3 +361,228 @@ def test_low_rating_api_settings_and_drop_cleanup_flow(tmp_path: Path, monkeypat
         assert dl_after is not None and dl_after["cleanup_status"] == "cleaned"
         assert c.emby_repo.list_series() == []
         assert client.get("/api/wall").json()["low_rating_count"] == 0
+
+
+def test_drop_only_never_deletes_qb_or_cloud_and_respects_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    app = create_app(start_scheduler=False)
+    with TestClient(app) as client:
+        c = app.state.container
+        c.settings_repo.patch(
+            "clouddrive2",
+            {
+                "enabled": True,
+                "url": "http://127.0.0.1:19798",
+                "api_token": "tok",
+                "media_library_dir": "/115open/embymedia",
+                "low_rating_delete_qb": True,
+            },
+        )
+        c.qb_repo.upsert_client(name="qb1", host="http://127.0.0.1:8080", enabled=True)
+        c.settings_repo.set(
+            "download_targets",
+            {"next_id": 2, "items": [{"id": 1, "qb_client": "qb1", "category": "web", "save_path": "/downloads/web"}]},
+        )
+        c.subs_repo.upsert(
+            {"tmdb_id": 55501, "tmdb_kind": "tv", "category": "tv", "title": "仅弃剧测试", "status": "active"}
+        )
+        c.downloads_repo.create(
+            {
+                "tmdb_id": 55501,
+                "tmdb_kind": "tv",
+                "title": "仅弃剧测试",
+                "season": 1,
+                "episodes": [1],
+                "torrent_hash": "hash_tv_55501",
+                "qb_client": "qb1",
+                "category": "web",
+                "raw_title": "Drop.Only.S01E01.2160p",
+                "status": "pushed",
+            }
+        )
+        # Same TMDB ID but movie record (conflict!) + ambiguous tag-only torrent
+        c.downloads_repo.create(
+            {
+                "tmdb_id": 55501,
+                "tmdb_kind": "movie",
+                "title": "同名同号电影",
+                "season": 1,
+                "episodes": [0],
+                "torrent_hash": "hash_movie_55501",
+                "qb_client": "qb1",
+                "category": "web",
+                "raw_title": "Same.Id.Movie.2026.2160p-[tmdb=55501]",
+                "status": "pushed",
+            }
+        )
+        alert = c.low_rating_alerts_repo.upsert_pending(
+            {
+                "tmdb_id": 55501,
+                "tmdb_kind": "tv",
+                "title": "仅弃剧测试",
+                "douban_rating": 4.2,
+                "cloud_path": "/115open/embymedia/cnshow/J-仅弃剧测试 (2026) [tmdb=55501]",
+            }
+        )
+        assert alert is not None
+
+        qb_deletes: list[tuple[str, bool]] = []
+        cd2_deletes: list[str] = []
+        fake_torrents = [
+            SimpleNamespace(hash="hash_tv_55501", name="Drop.Only.S01E01.2160p", category="web", save_path="/downloads/web"),
+            SimpleNamespace(
+                hash="hash_movie_55501",
+                name="Same.Id.Movie.2026.2160p-[tmdb=55501]",
+                category="web",
+                save_path="/downloads/web",
+            ),
+            SimpleNamespace(
+                hash="hash_movie_tag_only",
+                name="Another.Movie.2026.2160p.BluRay-[tmdb=55501]",
+                category="web",
+                save_path="/downloads/web",
+            ),
+        ]
+        monkeypatch.setattr(c.qb_pool, "list_torrents", lambda cfg: fake_torrents)
+        monkeypatch.setattr(
+            c.qb_pool,
+            "delete_torrent",
+            lambda cfg, h, delete_files=True: qb_deletes.append((h, bool(delete_files))),
+        )
+
+        class _FakeCd2:
+            def find_file_by_path(self, path: str) -> dict[str, Any] | None:
+                return {"name": "J-仅弃剧测试 (2026) [tmdb=55501]", "full_path": path, "is_dir": True}
+
+            def delete_file(self, path: str) -> tuple[bool, str]:
+                cd2_deletes.append(path)
+                return True, "ok"
+
+        monkeypatch.setattr(c.cd2_cleanup_service, "get_client", lambda: _FakeCd2())
+
+        # Case 1: "Drop only" (delete_cloud=False without delete_qb) must NEVER touch qB or CD2
+        r_only = client.post(f"/api/wall/low-rating/{alert['id']}/drop", json={"delete_cloud": False})
+        assert r_only.status_code == 200
+        assert r_only.json()["ok"] is True
+        assert qb_deletes == []
+        assert cd2_deletes == []
+        assert c.subs_repo.get(55501, "tv")["status"] == "ignored"
+
+        # Case 2: Explicit delete_qb=True with delete_qb_files=False skips movie conflict & movie tag
+        res_clean = c.cd2_cleanup_service.delete_low_rating_media(
+            55501,
+            "tv",
+            delete_cloud=False,
+            delete_qb=True,
+            delete_qb_files=False,
+            subs_repo=c.subs_repo,
+        )
+        assert res_clean["ok"] is True
+        assert qb_deletes == [("hash_tv_55501", False)]
+        assert res_clean["qb_skipped"] >= 2
+
+
+def test_low_rating_partial_failure_stays_visible_and_batch_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    app = create_app(start_scheduler=False)
+    c = app.state.container
+    c.settings_repo.patch(
+        "clouddrive2",
+        {
+            "enabled": True,
+            "url": "http://127.0.0.1:19798",
+            "api_token": "tok",
+            "media_library_dir": "/115open/embymedia",
+            "low_rating_delete_qb": True,
+        },
+    )
+    c.qb_repo.upsert_client(name="qb1", host="http://127.0.0.1:8080", enabled=True)
+    c.settings_repo.set(
+        "download_targets",
+        {"next_id": 2, "items": [{"id": 1, "qb_client": "qb1", "category": "web", "save_path": "/downloads/web"}]},
+    )
+    c.subs_repo.upsert({"tmdb_id": 66601, "tmdb_kind": "tv", "category": "tv", "title": "半失败剧", "status": "active"})
+    c.downloads_repo.create(
+        {
+            "tmdb_id": 66601,
+            "tmdb_kind": "tv",
+            "title": "半失败剧",
+            "season": 1,
+            "episodes": [1],
+            "torrent_hash": "hash_partial_1",
+            "qb_client": "qb1",
+            "category": "web",
+            "raw_title": "Partial.Show.S01E01.2160p",
+            "status": "pushed",
+        }
+    )
+    alert = c.low_rating_alerts_repo.upsert_pending(
+        {
+            "tmdb_id": 66601,
+            "tmdb_kind": "tv",
+            "title": "半失败剧",
+            "douban_rating": 4.0,
+            "cloud_path": "/115open/embymedia/cnshow/B-半失败剧 (2026) [tmdb=66601]",
+        }
+    )
+    assert alert is not None
+
+    qb_calls: list[str] = []
+    cd2_fail = [True]
+    monkeypatch.setattr(
+        c.qb_pool,
+        "list_torrents",
+        lambda cfg: [SimpleNamespace(hash="hash_partial_1", name="Partial.Show.S01E01", category="web", save_path="/downloads/web")],
+    )
+    monkeypatch.setattr(c.qb_pool, "delete_torrent", lambda cfg, h, delete_files=True: qb_calls.append(h))
+
+    class _ToggleCd2:
+        def find_file_by_path(self, path: str) -> dict[str, Any] | None:
+            return {"name": "B-半失败剧 (2026) [tmdb=66601]", "full_path": path, "is_dir": True}
+
+        def delete_file(self, path: str) -> tuple[bool, str]:
+            if cd2_fail[0]:
+                return False, "网盘临时超时"
+            return True, "已删除"
+
+    monkeypatch.setattr(c.cd2_cleanup_service, "get_client", lambda: _ToggleCd2())
+
+    # First attempt: qB succeeds, CD2 fails -> alert MUST stay visible even though subscription is ignored
+    r1 = c.wall_service.drop_low_rating_alert(alert["id"], delete_cloud=True, delete_qb=True)
+    assert r1["ok"] is False
+    assert qb_calls == ["hash_partial_1"]
+    assert c.subs_repo.get(66601, "tv")["status"] == "ignored"
+    visible = c.wall_service.list_low_rating_alerts()
+    assert len(visible) == 1
+    assert visible[0]["qb_cleanup_status"] == "done"
+    assert visible[0]["cloud_cleanup_status"] == "failed"
+
+    # Retry after CD2 recovers: must NOT repeat qB delete, and completes alert cleanly
+    cd2_fail[0] = False
+    r2 = c.wall_service.drop_low_rating_alert(alert["id"], delete_cloud=True, delete_qb=True)
+    assert r2["ok"] is True
+    assert qb_calls == ["hash_partial_1"]
+    assert c.wall_service.list_low_rating_alerts() == []
+
+    # Batch DB connection check: 20 alerts should not grow DB connections linearly
+    for idx in range(20):
+        tid = 70000 + idx
+        c.subs_repo.upsert({"tmdb_id": tid, "tmdb_kind": "tv", "category": "tv", "title": f"批量剧{idx}", "status": "active"})
+        c.low_rating_alerts_repo.upsert_pending(
+            {"tmdb_id": tid, "tmdb_kind": "tv", "title": f"批量剧{idx}", "douban_rating": 4.5}
+        )
+    conn_count = [0]
+    orig_connect = c.db.connect
+
+    def _counting_connect():
+        conn_count[0] += 1
+        return orig_connect()
+
+    monkeypatch.setattr(c.db, "connect", _counting_connect)
+    batch_alerts = c.wall_service.list_low_rating_alerts()
+    assert len(batch_alerts) == 20
+    assert conn_count[0] <= 6

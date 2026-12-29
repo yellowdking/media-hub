@@ -212,3 +212,94 @@ def test_svg_escape_anime_dash_parser_and_rss_prune(tmp_path: Path) -> None:
     assert pruned == 2
     remaining = {r["guid_key"] for r in c.rss_items_repo.list(limit=20)}
     assert remaining == {"g_3", "g_4", "g_5"}
+
+
+
+def test_auth_protects_docs_and_allows_local_qb_callback(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AUTH_PASSWORD", "pw_guard_test")
+    app = create_app(db_path=tmp_path / "auth_docs.db", start_scheduler=False)
+    with TestClient(app) as client:
+        assert client.get("/openapi.json").status_code == 401
+        assert client.get("/docs").status_code == 401
+        assert client.get("/api/library/backup/db").status_code == 401
+        assert client.get("/api/library/health").status_code == 200
+        # Localhost qB callback stays exempt without X-Forwarded-For
+        hook = client.post("/api/downloader/on-torrent-added?hash=deadbeef")
+        assert hook.status_code == 200
+        # Login unlocks docs and backup
+        assert client.post("/api/auth/login", json={"password": "pw_guard_test"}).status_code == 200
+        assert client.get("/openapi.json").status_code == 200
+        assert client.get("/api/library/backup/db").status_code == 200
+
+
+def test_settings_strict_bool_atomic_save_and_dynamic_emby_interval(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "settings_atomic.db", start_scheduler=False)
+    with TestClient(app) as client:
+        c = app.state.container
+        # Set valid initial values
+        r_init = client.put(
+            "/api/library/settings",
+            json={
+                "tmdb": {"language": "zh-CN"},
+                "emby": {"url": "http://127.0.0.1:8096", "sync_interval_minutes": 15},
+                "clouddrive2": {"delete_files": False, "low_rating_delete_qb": False},
+            },
+        )
+        assert r_init.status_code == 200
+        assert r_init.json()["clouddrive2"]["delete_files"] is False
+        assert r_init.json()["clouddrive2"]["low_rating_delete_qb"] is False
+
+        # Reject ambiguous string "false" / int / None on boolean cleanup switches
+        for bad_val in ("false", "0", 0, None):
+            bad_r = client.put("/api/library/settings", json={"clouddrive2": {"delete_files": bad_val}})
+            assert bad_r.status_code == 400
+            bad_r2 = client.put("/api/library/settings", json={"clouddrive2": {"low_rating_delete_qb": bad_val}})
+            assert bad_r2.status_code == 400
+        assert c.settings_repo.get("clouddrive2")["delete_files"] is False
+
+        # Atomic rollback: valid tmdb + invalid emby URL -> tmdb must NOT be written
+        bad_mix = client.put(
+            "/api/library/settings",
+            json={"tmdb": {"language": "en-US"}, "emby": {"url": "ftp://invalid-emby"}},
+        )
+        assert bad_mix.status_code == 400
+        assert c.settings_repo.get("tmdb")["language"] == "zh-CN"
+
+        # Dynamic Emby sync interval updates scheduler snapshot immediately and survives restart
+        for mins in (5, 45):
+            r_int = client.put("/api/library/settings", json={"emby": {"sync_interval_minutes": mins}})
+            assert r_int.status_code == 200
+            assert r_int.json()["emby"]["sync_interval_minutes"] == mins
+            snap = next(j for j in client.get("/api/library/overview").json()["jobs"] if j["name"] == "emby_sync")
+            assert snap["interval_seconds"] == mins * 60
+
+        # Non-manual job qb_watch returns 400 and exposes manual_triggerable=False
+        qb_watch_snap = next(j for j in client.get("/api/library/overview").json()["jobs"] if j["name"] == "qb_watch")
+        assert qb_watch_snap["manual_triggerable"] is False
+        assert client.post("/api/library/trigger/qb_watch").status_code == 400
+        assert client.post("/api/library/trigger/nonexistent_job").status_code == 404
+
+    # Restart app with same DB -> emby_sync interval still 45*60
+    app2 = create_app(db_path=tmp_path / "settings_atomic.db", start_scheduler=False)
+    snap2 = next(j for j in app2.state.container.scheduler.status_snapshot() if j["name"] == "emby_sync")
+    assert snap2["interval_seconds"] == 45 * 60
+
+
+def test_scheduler_detects_nested_subtask_failures_and_tracks_last_success() -> None:
+    sched = BackgroundScheduler()
+    sched.register("rss_poll", 60, lambda: {"feeds_polled": 1, "auto_download": {"errors": ["ShowA: qB refused"]}})
+    sched.register("rules_job", 60, lambda: {"rss_rules": {"pushed": 0, "failed": 1}})
+    sched.register("cd2_job", 60, lambda: {"items": [{"name": "T1", "status": "error", "detail": "删除失败"}]})
+    sched.register("ok_job", 60, lambda: {"status": "ok"})
+
+    for name in ("rss_poll", "rules_job", "cd2_job", "ok_job"):
+        asyncio.run(sched.run_now(name))
+
+    snaps = {s["name"]: s for s in sched.status_snapshot()}
+    assert snaps["rss_poll"]["last_status"] == "warn"
+    assert "auto_download" in snaps["rss_poll"]["last_error"]
+    assert snaps["rss_poll"]["last_success_at"] == ""
+    assert snaps["rules_job"]["last_status"] == "warn"
+    assert snaps["cd2_job"]["last_status"] == "warn"
+    assert snaps["ok_job"]["last_status"] == "ok"
+    assert snaps["ok_job"]["last_success_at"] != ""

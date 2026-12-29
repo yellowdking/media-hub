@@ -253,6 +253,7 @@ class MediaWallService:
         cat_map: dict[tuple[int, str], dict[str, Any]] | None = None,
         emby_by_tmdb: dict[int, dict[str, Any]] | None = None,
         chase_policy: dict[str, Any] | None = None,
+        persist_bindings: bool = True,
     ) -> tuple[dict[tuple[int, str], dict[str, Any]], list[dict[str, Any]]]:
         """Group cached RSS items by resolved (tmdb_id, tmdb_kind), returning unrecognized groups separately."""
         self.tmdb_resolver.ensure_loaded()
@@ -383,8 +384,9 @@ class MediaWallService:
 
             grp["items"].append((row, parsed, sp))
 
-        for (b_tid, b_tk), gks in pending_binds.items():
-            self.rss_items_repo.bind_tmdb_for_guid_keys(gks, b_tid, b_tk)
+        if persist_bindings:
+            for (b_tid, b_tk), gks in pending_binds.items():
+                self.rss_items_repo.bind_tmdb_for_guid_keys(gks, b_tid, b_tk)
 
         return grouped, list(unrecognized.values())
 
@@ -518,7 +520,8 @@ class MediaWallService:
             cr = cat_map.get((tid, tk))
             er = emby_by_tmdb.get(tid)
             if tk == "movie":
-                ended = bool(er) or self.downloads_repo.has_download_for_tmdb(tid, "movie")
+                in_emby_movie = bool(er and str(er.get("category") or "") == "movie")
+                ended = in_emby_movie or self.downloads_repo.has_download_for_tmdb(tid, "movie")
             elif grouped is not None and self._has_unseen_new_season_or_ep(
                 tid,
                 grouped.get((tid, tk)),
@@ -594,7 +597,8 @@ class MediaWallService:
             cat_row = cat_map.get(key)
             emby_row = emby_by_tmdb.get(tid)
             if tkind == "movie":
-                ended = bool(emby_row) or self.downloads_repo.has_download_for_tmdb(tid, "movie")
+                in_emby_movie = bool(emby_row and str(emby_row.get("category") or "") == "movie")
+                ended = in_emby_movie or self.downloads_repo.has_download_for_tmdb(tid, "movie")
             elif self._has_unseen_new_season_or_ep(tid, grp, emby_eps_by_tmdb.get(tid, {}), offset_rules, cat_row=cat_row):
                 ended = False
             else:
@@ -626,27 +630,20 @@ class MediaWallService:
             return "待启动"
         return f"下载中 {int(prog * 100)}%"
 
-    def build_wall(
-        self,
-        *,
-        category: str = "all",
-        filter_mode: str = "all",
-        search: str = "",
-        refresh_qb: bool = False,
-    ) -> dict[str, Any]:
-        """Home poster wall: strictly shows unsubscribed, non-Emby candidates meeting spec visibility."""
-        self.get_qb_inventory(force_refresh=refresh_qb)
+    def sync_wall_state(self, *, refresh_tmdb: bool = False) -> dict[str, Any]:
+        """Explicit write-path sync: backfill RSS bindings, auto-enroll eligible shows, and update completion states."""
         cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
         emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
         _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
         offset_rules = self.renamer_repo.list_rules(enabled_only=True)
         chase_policy = self.settings_repo.get("chase_policy")
-        grouped, unrec_groups = self._collect_media_groups(
+        grouped, _ = self._collect_media_groups(
             cat_map=cat_map,
             emby_by_tmdb=emby_by_tmdb,
             chase_policy=chase_policy,
+            persist_bindings=True,
         )
-        self.sync_auto_subscriptions(
+        added = self.sync_auto_subscriptions(
             grouped,
             cat_map=cat_map,
             emby_by_tmdb=emby_by_tmdb,
@@ -654,13 +651,38 @@ class MediaWallService:
             offset_rules=offset_rules,
             chase_policy=chase_policy,
         )
-        self.sync_subscription_completion_states(
-            refresh_tmdb=False,
+        comp = self.sync_subscription_completion_states(
+            refresh_tmdb=refresh_tmdb,
             grouped=grouped,
             cat_map=cat_map,
             emby_by_tmdb=emby_by_tmdb,
             emby_eps_by_tmdb=emby_eps_by_tmdb,
             offset_rules=offset_rules,
+        )
+        return {"ok": True, "auto_subscribed": added, **comp}
+
+    def build_wall(
+        self,
+        *,
+        category: str = "all",
+        filter_mode: str = "all",
+        search: str = "",
+        refresh_qb: bool = False,
+        limit: int = 240,
+        offset: int = 0,
+        pending_rss_limit: int = 50,
+        pending_rss_offset: int = 0,
+    ) -> dict[str, Any]:
+        """Home poster wall: strictly read-only view of unsubscribed, non-Emby candidates."""
+        self.get_qb_inventory(force_refresh=refresh_qb)
+        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
+        chase_policy = self.settings_repo.get("chase_policy")
+        grouped, unrec_groups = self._collect_media_groups(
+            cat_map=cat_map,
+            emby_by_tmdb=emby_by_tmdb,
+            chase_policy=chase_policy,
+            persist_bindings=False,
         )
         subs = {(int(s["tmdb_id"]), s["tmdb_kind"]): s for s in self.subs_repo.list()}
         chase_targets = list_chase_targets(self.settings_repo)
@@ -734,7 +756,7 @@ class MediaWallService:
             )
 
         cards.sort(
-            key=lambda c: (bool(c["qb_status"]), c["rss_item_count"], c["year"] or 0),
+            key=lambda c: (bool(c["qb_status"]), c["rss_item_count"], c["year"] or 0, int(c["tmdb_id"])),
             reverse=True,
         )
 
@@ -752,57 +774,88 @@ class MediaWallService:
             if r.get("category") != "short_drama" and (category == "all" or (r.get("category") or "tv") == category)
         ]
         mode_cfg = self.settings_repo.get("mode")
-        low_rating_alerts = self.list_low_rating_alerts()
+        low_rating_alerts = self.list_low_rating_alerts(
+            emby_by_tmdb=emby_by_tmdb,
+            cat_map=cat_map,
+            subs_by_key=subs,
+        )
+        eff_limit = max(1, min(int(limit), 500))
+        eff_offset = max(0, int(offset))
+        eff_pr_limit = max(1, min(int(pending_rss_limit), 200))
+        eff_pr_offset = max(0, int(pending_rss_offset))
+        paged_cards = cards[eff_offset : eff_offset + eff_limit]
+        paged_pr = filtered_rss[eff_pr_offset : eff_pr_offset + eff_pr_limit]
         return {
             "mode": mode_cfg,
             "has_tmdb_key": self.tmdb_resolver.get_tmdb_client() is not None,
             "counts": cat_counts,
+            "total_cards": len(cards),
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + len(paged_cards)) < len(cards),
             "pending_ident_count": len(filtered_qb) + len(filtered_rss),
             "pending_qb": filtered_qb,
-            "pending_rss": filtered_rss[:50],
+            "pending_rss_total": len(filtered_rss),
+            "pending_rss": paged_pr,
             "low_rating_count": len(low_rating_alerts),
             "low_rating_alerts": low_rating_alerts,
-            "cards": cards[:240],
+            "cards": paged_cards,
         }
 
-    def list_low_rating_alerts(self) -> list[dict[str, Any]]:
-        """Return pending low-rating alerts enriched with Emby/CD2 paths and delete defaults."""
+    def list_low_rating_alerts(
+        self,
+        *,
+        emby_by_tmdb: dict[int, dict[str, Any]] | None = None,
+        cat_map: dict[tuple[int, str], dict[str, Any]] | None = None,
+        subs_by_key: dict[tuple[int, str], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return pending low-rating alerts enriched with Emby/CD2 paths using batch DB lookups."""
         rows = self.low_rating_alerts_repo.list(status="pending")
         if not rows:
             return []
         cd2_cfg = self.settings_repo.get("clouddrive2")
         media_library_dir = str(cd2_cfg.get("media_library_dir") or "").strip()
         delete_qb_default = bool(cd2_cfg.get("low_rating_delete_qb", True))
-        emby_by_tmdb = {
-            int(r["tmdb_id"]): r
-            for r in self.emby_repo.list_series()
-            if r.get("tmdb_id") is not None
-        }
-        cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        if emby_by_tmdb is None:
+            emby_by_tmdb = {
+                int(r["tmdb_id"]): r
+                for r in self.emby_repo.list_series()
+                if r.get("tmdb_id") is not None
+            }
+        if cat_map is None:
+            cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
+        if subs_by_key is None:
+            subs_by_key = {(int(s["tmdb_id"]), str(s["tmdb_kind"])): s for s in self.subs_repo.list()}
 
         out: list[dict[str, Any]] = []
         for row in rows:
             tid = int(row["tmdb_id"])
             tkind = str(row.get("tmdb_kind") or "tv")
-            sub = self.subs_repo.get(tid, tkind)
-            if sub is not None and sub.get("status") == "ignored":
+            sub = subs_by_key.get((tid, tkind))
+            drop_requested = bool(row.get("drop_requested"))
+            last_error = str(row.get("last_error") or "")
+            if sub is not None and sub.get("status") == "ignored" and not drop_requested and not last_error:
                 continue
             emby_row = emby_by_tmdb.get(tid)
             cat_row = cat_map.get((tid, tkind))
             emby_path = str((emby_row or {}).get("path") or row.get("emby_path") or "")
+            emby_sid = str((emby_row or {}).get("emby_series_id") or "")
             cloud_path = str(row.get("cloud_path") or "")
             if self.cd2_cleanup_service is not None:
                 _, live_emby, live_cloud = self.cd2_cleanup_service.resolve_media_cloud_path(
                     tid,
                     tmdb_kind=tkind,
                     emby_path=emby_path,
+                    emby_series_id=emby_sid,
+                    media_library_dir=media_library_dir,
+                    emby_by_tmdb=emby_by_tmdb,
+                    cfg=cd2_cfg,
                 )
                 if live_emby:
                     emby_path = live_emby
                 if live_cloud:
                     cloud_path = live_cloud
             poster_path = (cat_row or {}).get("poster_path") or (sub or {}).get("poster_path") or ""
-            emby_sid = (emby_row or {}).get("emby_series_id") or ""
             out.append(
                 {
                     "id": int(row["id"]),
@@ -819,7 +872,10 @@ class MediaWallService:
                     "media_library_dir": media_library_dir,
                     "delete_qb_default": delete_qb_default,
                     "poster_url": self._poster_url(poster_path=poster_path, emby_series_id=emby_sid),
-                    "last_error": str(row.get("last_error") or ""),
+                    "last_error": last_error,
+                    "qb_cleanup_status": str(row.get("qb_cleanup_status") or "pending"),
+                    "cloud_cleanup_status": str(row.get("cloud_cleanup_status") or "pending"),
+                    "drop_requested": drop_requested,
                     "updated_at": str(row.get("updated_at") or ""),
                 }
             )
@@ -831,6 +887,7 @@ class MediaWallService:
         *,
         delete_cloud: bool = True,
         delete_qb: bool | None = None,
+        delete_qb_files: bool = True,
     ) -> dict[str, Any]:
         """Confirm dropping a low-rating show: cancel chase, optionally delete qB tasks and CD2 dir."""
         alert = self.low_rating_alerts_repo.get(alert_id)
@@ -838,6 +895,10 @@ class MediaWallService:
             raise ValueError("低分预警记录不存在")
         tid = int(alert["tmdb_id"])
         tkind = str(alert.get("tmdb_kind") or "tv")
+        prev_qb_status = str(alert.get("qb_cleanup_status") or "pending")
+        prev_cloud_status = str(alert.get("cloud_cleanup_status") or "pending")
+        skip_qb = bool(alert.get("drop_requested")) and prev_qb_status == "done"
+        skip_cloud = bool(alert.get("drop_requested")) and prev_cloud_status == "done"
 
         if self.cd2_cleanup_service is not None:
             res = self.cd2_cleanup_service.delete_low_rating_media(
@@ -845,6 +906,9 @@ class MediaWallService:
                 tkind,
                 delete_cloud=delete_cloud,
                 delete_qb=delete_qb,
+                delete_qb_files=delete_qb_files,
+                skip_qb=skip_qb,
+                skip_cloud=skip_cloud,
                 subs_repo=self.subs_repo,
                 pending_ident_repo=self.pending_ident_repo,
                 catalog_repo=self.catalog_repo,
@@ -858,13 +922,26 @@ class MediaWallService:
                 "tmdb_id": tid,
                 "tmdb_kind": tkind,
                 "subscription_ignored": True,
+                "qb_status": "skipped",
                 "qb_deleted": 0,
+                "qb_skipped": 0,
                 "qb_errors": [],
                 "cloud_status": "skipped",
                 "cloud_path": str(alert.get("cloud_path") or ""),
                 "cloud_error": "",
                 "errors": [],
             }
+
+        qb_step = "done" if skip_qb else str(res.get("qb_status") or "skipped")
+        raw_cloud_st = str(res.get("cloud_status") or "skipped")
+        if skip_cloud:
+            cloud_step = "done"
+        elif raw_cloud_st in ("deleted", "already_absent", "skipped_not_found"):
+            cloud_step = "done"
+        elif raw_cloud_st == "skipped":
+            cloud_step = "skipped"
+        else:
+            cloud_step = "failed"
 
         final_cloud = str(res.get("cloud_path") or alert.get("cloud_path") or "")
         if res.get("ok"):
@@ -873,6 +950,9 @@ class MediaWallService:
                 "dropped",
                 cloud_path=final_cloud,
                 last_error="",
+                qb_cleanup_status=qb_step,
+                cloud_cleanup_status=cloud_step,
+                drop_requested=True,
             )
         else:
             updated = self.low_rating_alerts_repo.mark_status(
@@ -880,6 +960,9 @@ class MediaWallService:
                 "pending",
                 cloud_path=final_cloud,
                 last_error="; ".join(res.get("errors") or []),
+                qb_cleanup_status=qb_step,
+                cloud_cleanup_status=cloud_step,
+                drop_requested=True,
             )
         return {"alert": updated, **res}
 
@@ -898,34 +981,20 @@ class MediaWallService:
         category: str = "all",
         search: str = "",
         refresh_qb: bool = False,
+        limit: int = 240,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """Dedicated following wall separated by active vs completed (with ongoing wash upgrade counts)."""
+        """Dedicated following wall (strictly read-only), separated by active vs completed."""
         self.get_qb_inventory(force_refresh=refresh_qb)
         cat_map = {(c["tmdb_id"], c["tmdb_kind"]): c for c in self.catalog_repo.list_all()}
         emby_by_tmdb = {int(r["tmdb_id"]): r for r in self.emby_repo.list_series() if r.get("tmdb_id") is not None}
         _, emby_eps_by_tmdb = self.emby_repo.get_all_episodes_map()
-        offset_rules = self.renamer_repo.list_rules(enabled_only=True)
         chase_policy = self.settings_repo.get("chase_policy")
         grouped, _ = self._collect_media_groups(
             cat_map=cat_map,
             emby_by_tmdb=emby_by_tmdb,
             chase_policy=chase_policy,
-        )
-        self.sync_auto_subscriptions(
-            grouped,
-            cat_map=cat_map,
-            emby_by_tmdb=emby_by_tmdb,
-            emby_eps_by_tmdb=emby_eps_by_tmdb,
-            offset_rules=offset_rules,
-            chase_policy=chase_policy,
-        )
-        self.sync_subscription_completion_states(
-            refresh_tmdb=False,
-            grouped=grouped,
-            cat_map=cat_map,
-            emby_by_tmdb=emby_by_tmdb,
-            emby_eps_by_tmdb=emby_eps_by_tmdb,
-            offset_rules=offset_rules,
+            persist_bindings=False,
         )
         subs = [s for s in self.subs_repo.list() if s["status"] in ("active", "completed")]
         show_ig, season_ig, ep_ig = self._build_ignores_index()
@@ -1045,15 +1114,22 @@ class MediaWallService:
             )
 
         cards.sort(
-            key=lambda c: (bool(c["qb_status"]), c["rss_item_count"], c["emby_ep_count"], c["year"] or 0),
+            key=lambda c: (bool(c["qb_status"]), c["rss_item_count"], c["emby_ep_count"], c["year"] or 0, int(c["tmdb_id"])),
             reverse=True,
         )
+        eff_limit = max(1, min(int(limit), 500))
+        eff_offset = max(0, int(offset))
+        paged_cards = cards[eff_offset : eff_offset + eff_limit]
         return {
             "mode": self.settings_repo.get("mode"),
             "state": state,
             "state_counts": state_counts,
             "counts": cat_counts,
-            "cards": cards[:240],
+            "total_cards": len(cards),
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + len(paged_cards)) < len(cards),
+            "cards": paged_cards,
         }
 
     def _collect_single_media_group(
@@ -1525,14 +1601,20 @@ class MediaWallService:
         *,
         only_tmdb: tuple[int, str] | None = None,
         immediate_start: bool = False,
+        exclude_hashes: set[str] | None = None,
+        exclude_download_ids: set[int] | None = None,
+        require_disk_ok: bool = False,
     ) -> dict[str, Any]:
-        grouped, _ = self._collect_media_groups()
+        grouped, _ = self._collect_media_groups(persist_bindings=True)
         auto_subscribed = self.sync_auto_subscriptions(grouped)
         self.sync_subscription_completion_states(refresh_tmdb=(only_tmdb is None), grouped=grouped)
         res = self.planner.run_auto_download(
             grouped=grouped,
             only_tmdb=only_tmdb,
             immediate_start=immediate_start,
+            exclude_hashes=exclude_hashes,
+            exclude_download_ids=exclude_download_ids,
+            require_disk_ok=require_disk_ok,
         )
         res["auto_subscribed"] = auto_subscribed
         return res

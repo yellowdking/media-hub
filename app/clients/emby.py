@@ -144,7 +144,10 @@ class EmbyClient:
 
     def list_all_episodes_paginated(self, page_size: int = 2000) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
+        seen_item_ids: set[str] = set()
+        seen_ep_keys: set[tuple[str, int, int, str]] = set()
         offset = 0
+        declared_total = 0
         with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0), trust_env=False) as client:
             while True:
                 data = self._request_json(
@@ -160,15 +163,39 @@ class EmbyClient:
                 )
                 batch = data.get("Items") or []
                 total = int(data.get("TotalRecordCount") or 0)
+                if total > 0:
+                    if declared_total == 0:
+                        declared_total = total
+                    elif total < offset:
+                        raise RuntimeError(f"Emby 分集总数异常矛盾 (total={total} < offset={offset})")
                 if not batch:
+                    if declared_total > 0 and offset < declared_total:
+                        raise RuntimeError(
+                            f"Emby 分集分页提前返回空页 (已获取 {offset}/{declared_total})，拒绝覆盖本地快照"
+                        )
                     break
+
+                page_new_items = 0
                 for ep in batch:
+                    item_id = str(ep.get("Id") or "").strip()
                     series_id = str(ep.get("SeriesId") or "").strip()
                     season = ep.get("ParentIndexNumber")
                     episode = ep.get("IndexNumber")
+                    path = ep.get("Path") or ""
+                    if item_id:
+                        if item_id in seen_item_ids:
+                            continue
+                        seen_item_ids.add(item_id)
+                        page_new_items += 1
+                    else:
+                        dedup_key = (series_id, int(season) if season is not None else -1, int(episode) if episode is not None else -1, path)
+                        if dedup_key in seen_ep_keys:
+                            continue
+                        seen_ep_keys.add(dedup_key)
+                        page_new_items += 1
+
                     if not series_id or season is None or episode is None:
                         continue
-                    path = ep.get("Path") or ""
                     res = infer_resolution_from_path(path)
                     is_hdr, is_hfr = infer_hdr_hfr_from_path(path)
                     res, is_hdr, is_hfr = _merge_stream_specs(ep, res, is_hdr, is_hfr)
@@ -183,8 +210,20 @@ class EmbyClient:
                             "is_hfr": is_hfr,
                         }
                     )
+
+                if page_new_items == 0:
+                    raise RuntimeError(
+                        f"Emby 分集分页返回重复页 (offset={offset}, batch={len(batch)})，拒绝覆盖本地快照"
+                    )
                 offset += len(batch)
-                if (total > 0 and offset >= total) or len(batch) < page_size:
+                if declared_total > 0:
+                    if offset >= declared_total:
+                        break
+                    if len(batch) < page_size:
+                        raise RuntimeError(
+                            f"Emby 分集分页提前截断 (已获取 {offset}/{declared_total})，拒绝覆盖本地快照"
+                        )
+                elif len(batch) < page_size:
                     break
         return results
 

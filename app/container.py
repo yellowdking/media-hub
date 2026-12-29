@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.clients.qbittorrent import QbClientPool
 from app.clients.rss import RssClient
@@ -193,10 +194,26 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         cd2_cleanup_service=cd2_cleanup_service,
     )
 
+    def _emby_sync_interval() -> int:
+        emby_cfg = settings_repo.get("emby") or {}
+        mins = max(5, int(emby_cfg.get("sync_interval_minutes", 15) or 15))
+        return mins * 60
+
+    def _run_emby_sync_and_reconcile() -> dict[str, Any]:
+        res = library_service.sync_emby_library()
+        if isinstance(res, dict) and res.get("status") == "ok":
+            wall_service.sync_wall_state(refresh_tmdb=False)
+        return res
+
     scheduler = BackgroundScheduler()
-    scheduler.register("emby_sync", 900, library_service.sync_emby_library)
+    scheduler.register(
+        "emby_sync",
+        _emby_sync_interval(),
+        _run_emby_sync_and_reconcile,
+        interval_fn=_emby_sync_interval,
+    )
     scheduler.register("rss_poll", 60, wall_service.poll_all_feeds)
-    scheduler.register("qb_watch", 3, renamer_service.watch_new_torrents)
+    scheduler.register("qb_watch", 3, renamer_service.watch_new_torrents, manual_triggerable=False)
     scheduler.register("qb_manager", 300, qb_manager_service.run_cycle)
     scheduler.register("renamer", 60, renamer_service.run_all)
     scheduler.register(

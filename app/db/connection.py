@@ -72,6 +72,9 @@ class Database:
             self._ensure_column(conn, "rename_rules", "tmdb_id", "INTEGER")
             self._ensure_column(conn, "rename_rules", "max_source_ep", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "tmdb_catalog", "seasons_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "low_rating_alerts", "qb_cleanup_status", "TEXT NOT NULL DEFAULT 'pending'")
+            self._ensure_column(conn, "low_rating_alerts", "cloud_cleanup_status", "TEXT NOT NULL DEFAULT 'pending'")
+            self._ensure_column(conn, "low_rating_alerts", "drop_requested", "INTEGER NOT NULL DEFAULT 0")
             self._seed_defaults(conn)
 
     def _seed_defaults(self, conn: sqlite3.Connection) -> None:

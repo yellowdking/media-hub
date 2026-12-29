@@ -24,11 +24,13 @@ def _make_weekly_eps(start_ep: int, count: int, start_date: str) -> list[dict[st
 
 
 def _tokyo_revengers_data() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    ep62_air = date.today() - timedelta(days=2)
+    cour4_start = (ep62_air - timedelta(days=7 * 11)).isoformat()
     s1_eps = [
         *_make_weekly_eps(1, 24, "2021-04-11"),
         *_make_weekly_eps(25, 13, "2023-01-08"),
         *_make_weekly_eps(38, 13, "2023-10-04"),
-        *_make_weekly_eps(51, 13, "2026-10-02"),
+        *_make_weekly_eps(51, 13, cour4_start),
     ]
     meta = {
         "counts": {"1": 63},

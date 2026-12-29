@@ -86,6 +86,7 @@ class ClearMappingReq(BaseModel):
 class DropLowRatingReq(BaseModel):
     delete_cloud: bool = True
     delete_qb: bool | None = None
+    delete_qb_files: bool = True
 
 
 @router.get("")
@@ -95,12 +96,20 @@ def get_wall(
     filter: str = "all",
     search: str = "",
     refresh_qb: bool = False,
+    limit: int = 240,
+    offset: int = 0,
+    pending_rss_limit: int = 50,
+    pending_rss_offset: int = 0,
 ) -> dict[str, Any]:
     return request.app.state.container.wall_service.build_wall(
         category=category,
         filter_mode=filter,
         search=search,
         refresh_qb=refresh_qb,
+        limit=limit,
+        offset=offset,
+        pending_rss_limit=pending_rss_limit,
+        pending_rss_offset=pending_rss_offset,
     )
 
 
@@ -111,13 +120,22 @@ def get_following_wall(
     category: str = "all",
     search: str = "",
     refresh_qb: bool = False,
+    limit: int = 240,
+    offset: int = 0,
 ) -> dict[str, Any]:
     return request.app.state.container.wall_service.build_following_wall(
         state=state,
         category=category,
         search=search,
         refresh_qb=refresh_qb,
+        limit=limit,
+        offset=offset,
     )
+
+
+@router.post("/sync")
+def sync_wall_state(request: Request, refresh_tmdb: bool = False) -> dict[str, Any]:
+    return request.app.state.container.wall_service.sync_wall_state(refresh_tmdb=refresh_tmdb)
 
 
 @router.get("/media/{tmdb_kind}/{tmdb_id}")
@@ -337,6 +355,7 @@ async def drop_low_rating(alert_id: int, payload: DropLowRatingReq, request: Req
             alert_id,
             delete_cloud=payload.delete_cloud,
             delete_qb=payload.delete_qb,
+            delete_qb_files=payload.delete_qb_files,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

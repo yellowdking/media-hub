@@ -315,3 +315,53 @@ def test_single_qb_ssd_isolation_0delay_start_and_renamer_dir_guard(tmp_path: Pa
 
     ops = c.renamer_service.preview_tmdb_tag(include_qb=False)
     assert all("cat_a" not in op["old_path"].replace("\\", "/").split("/") for op in ops)
+
+
+
+def test_rss_rule_history_filter_exhausted_pagination_and_retry(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "rss_hist_filter.db", start_scheduler=False)
+    c = app.state.container
+    feed = c.feeds_repo.create(name="SiteH", url="https://example.com/rss")
+    rule = c.rss_rules_repo.create(
+        {"name": "RuleH", "feed_ids": [int(feed["id"])], "qb_client": "qb1", "category": "movies"}
+    )
+    rid = int(rule["id"])
+    fid = int(feed["id"])
+
+    # Seed 108 history entries: oldest 2 failed with retry_count=3 (exhausted), newest 106 pushed
+    for idx in range(2):
+        c.rss_rules_repo.upsert_history(
+            rule_id=rid,
+            feed_id=fid,
+            guid_key=f"gk_fail_{idx}",
+            raw_title=f"Failed Movie {idx}",
+            status="failed",
+            error_msg="qBittorrent 拒绝添加种子: Fails.",
+            retry_delta=3,
+        )
+    for idx in range(106):
+        c.rss_rules_repo.upsert_history(
+            rule_id=rid,
+            feed_id=fid,
+            guid_key=f"gk_ok_{idx}",
+            raw_title=f"Pushed Movie {idx}",
+            status="pushed",
+        )
+
+    with TestClient(app) as client:
+        # Filter exhausted immediately surfaces both buried failed records without paging all 108
+        ex_res = client.get("/api/rss/rule-history?status=exhausted&with_meta=true").json()
+        assert ex_res["total"] == 2
+        assert len(ex_res["items"]) == 2
+        target_id = int(ex_res["items"][0]["id"])
+
+        # Pagination check
+        p1 = client.get("/api/rss/rule-history?limit=50&offset=0&with_meta=true").json()
+        assert p1["total"] == 108 and len(p1["items"]) == 50 and p1["has_more"] is True
+
+        # Reset retry count manually
+        rst = client.post(f"/api/rss/rule-history/{target_id}/retry")
+        assert rst.status_code == 200
+        assert rst.json()["item"]["retry_count"] == 0
+        ex_after = client.get("/api/rss/rule-history?status=exhausted&with_meta=true").json()
+        assert ex_after["total"] == 1

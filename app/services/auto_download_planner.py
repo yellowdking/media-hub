@@ -262,11 +262,18 @@ class AutoDownloadPlanner:
 
         return self.tmdb_resolver.resolve_parsed(parsed, allow_api=False)
 
-    def get_qb_inventory(self, *, force_refresh: bool = False) -> dict[tuple[int, str, int, int], dict[str, Any]]:
+    def get_qb_inventory(
+        self,
+        *,
+        force_refresh: bool = False,
+        exclude_hashes: set[str] | None = None,
+    ) -> dict[tuple[int, str, int, int], dict[str, Any]]:
+        norm_excl = {h.strip().lower() for h in (exclude_hashes or set()) if h and h.strip()}
         now = time.monotonic()
-        with self._inv_lock:
-            if not force_refresh and self._qb_inv_loaded and (now - self._qb_inv_ts) < 45.0:
-                return self._qb_inv_map
+        if not norm_excl:
+            with self._inv_lock:
+                if not force_refresh and self._qb_inv_loaded and (now - self._qb_inv_ts) < 45.0:
+                    return self._qb_inv_map
 
         self.tmdb_resolver.ensure_loaded()
         offset_rules = self.renamer_repo.list_rules(enabled_only=True)
@@ -293,6 +300,8 @@ class AutoDownloadPlanner:
                 if not is_torrent_in_chase_scope(chase_targets, cname, t):
                     continue
                 t_hash = str(getattr(t, "hash", "") or "")
+                if norm_excl and t_hash.lower() in norm_excl:
+                    continue
                 if t_hash and t_hash.lower() in rule_hashes and self.downloads_repo.find_by_hash(t_hash) is None:
                     continue
                 t_name = str(getattr(t, "name", "") or "")
@@ -431,11 +440,14 @@ class AutoDownloadPlanner:
                             inv[sk] = info
 
         with self._inv_lock:
-            self._qb_inv_map = inv
             self._qb_part_inv = part_inv
-            self._qb_show_status = show_status
-            self._qb_inv_ts = now
-            self._qb_inv_loaded = True
+            if not norm_excl:
+                self._qb_inv_map = inv
+                self._qb_show_status = show_status
+                self._qb_inv_ts = now
+                self._qb_inv_loaded = True
+            else:
+                self._qb_inv_loaded = False
         return inv
 
     def _delete_old_if_paused_zero(
@@ -664,6 +676,7 @@ class AutoDownloadPlanner:
         client_metrics: dict[str, dict[str, Any]] | None = None,
         site_last_push: dict[str, float] | None = None,
         immediate_start: bool = False,
+        require_disk_ok: bool = False,
     ) -> dict[str, Any]:
         chase_targets = list_chase_targets(self.settings_repo)
         req_bytes = int(row.get("enclosure_bytes") or parsed.size_bytes or 0)
@@ -714,6 +727,8 @@ class AutoDownloadPlanner:
                     qb_pool=None if (chosen_target and f"id:{chosen_target['id']}" in eff_metrics) or qb_name in eff_metrics else self.qb_pool,
                     qb_cfg=qb_cfg,
                 )
+            if require_disk_ok and not disk_ok:
+                raise RuntimeError("磁盘空间不足，跳过推送")
             feed = self.feeds_repo.get(int(row["feed_id"])) if row.get("feed_id") else None
             dl_proxy = self._global_proxy() if (feed and feed.get("use_proxy")) else ""
             dl_cookie = str((feed or {}).get("site_cookie") or "").strip()
@@ -1056,12 +1071,18 @@ class AutoDownloadPlanner:
         grouped: dict[tuple[int, str], dict[str, Any]],
         only_tmdb: tuple[int, str] | None = None,
         immediate_start: bool = False,
+        exclude_hashes: set[str] | None = None,
+        exclude_download_ids: set[int] | None = None,
+        require_disk_ok: bool = False,
     ) -> dict[str, Any]:
         with self._download_lock:
             mode_cfg = self.settings_repo.get("mode")
             dry_run = bool(mode_cfg.get("auto_download_dry_run", True))
-            qb_inv = self.get_qb_inventory(force_refresh=True)
-            dl_best = self.downloads_repo.list_best_by_episode(include_dry_run=dry_run)
+            qb_inv = self.get_qb_inventory(force_refresh=True, exclude_hashes=exclude_hashes)
+            dl_best = self.downloads_repo.list_best_by_episode(
+                include_dry_run=dry_run,
+                exclude_ids=exclude_download_ids,
+            )
             _, emby_by_tmdb = self.emby_repo.get_all_episodes_map()
             offset_rules = self.renamer_repo.list_rules(enabled_only=True)
             subs = {(int(s["tmdb_id"]), s["tmdb_kind"]): s for s in self.subs_repo.list()}
@@ -1074,6 +1095,7 @@ class AutoDownloadPlanner:
             skipped_dup = 0
             errors: list[str] = []
             expired_guids: list[str] = []
+            pushed_records: list[dict[str, Any]] = []
 
             for key, grp in grouped.items():
                 if only_tmdb is not None and key != only_tmdb:
@@ -1104,7 +1126,7 @@ class AutoDownloadPlanner:
                     nonlocal pushed, upgraded
                     gk = str(cand_row.get("guid_key") or "")
                     try:
-                        self.push_release(
+                        push_out = self.push_release(
                             row=cand_row,
                             parsed=cand_parsed,
                             spec=cand_sp,
@@ -1125,9 +1147,12 @@ class AutoDownloadPlanner:
                             client_metrics=cycle_metrics,
                             site_last_push=site_last_push,
                             immediate_start=immediate_start,
+                            require_disk_ok=require_disk_ok,
                         )
                         if gk:
                             self._failed_guids.pop(gk, None)
+                        if isinstance(push_out, dict):
+                            pushed_records.append(push_out.get("record") if isinstance(push_out.get("record"), dict) else push_out)
                         if is_upgrade:
                             upgraded += 1
                         else:
@@ -1898,6 +1923,7 @@ class AutoDownloadPlanner:
                 "upgraded": upgraded,
                 "skipped_dup": skipped_dup,
                 "errors": errors,
+                "pushed_records": pushed_records,
             }
 
     def cleanup_superseded(self) -> dict[str, Any]:

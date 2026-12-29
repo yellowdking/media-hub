@@ -57,6 +57,23 @@ class SettingsRepo:
             self._json_cache[key] = serialized
         return value
 
+    def set_many(self, values: dict[str, dict[str, Any]]) -> None:
+        if not values:
+            return
+        now = utc_now_iso()
+        serialized_map = {k: json.dumps(v, ensure_ascii=False) for k, v in values.items()}
+        with self.db.transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                [(k, s, now) for k, s in serialized_map.items()],
+            )
+        with self._lock:
+            for k, s in serialized_map.items():
+                self._json_cache[k] = s
+
     def patch(self, key: str, updates: dict[str, Any]) -> dict[str, Any]:
         cur = self.get(key)
         cur.update(updates)
@@ -488,14 +505,33 @@ class RssRulesRepo:
             ).fetchone()
         return _row_to_dict(row)
 
-    def list_history(self, *, rule_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_history(
+        self,
+        *,
+        rule_id: int | None = None,
+        status: str | None = None,
+        exhausted_only: bool = False,
+        max_retries: int = 3,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
         clauses = ["h.status != 'baseline'"]
         params: list[Any] = []
         if rule_id is not None:
             clauses.append("h.rule_id = ?")
             params.append(int(rule_id))
+        if status and status != "all":
+            if status == "exhausted":
+                clauses.append("h.status = 'failed' AND h.retry_count >= ?")
+                params.append(int(max_retries))
+            else:
+                clauses.append("h.status = ?")
+                params.append(str(status))
+        if exhausted_only:
+            clauses.append("h.status = 'failed' AND h.retry_count >= ?")
+            params.append(int(max_retries))
         where = " WHERE " + " AND ".join(clauses)
-        params.append(int(limit))
+        params.extend([int(limit), max(0, int(offset))])
         with self.db.transaction() as conn:
             return _rows_to_dicts(
                 conn.execute(
@@ -506,11 +542,55 @@ class RssRulesRepo:
                     LEFT JOIN rss_feeds f ON f.id = h.feed_id
                     {where}
                     ORDER BY h.updated_at DESC, h.id DESC
-                    LIMIT ?
+                    LIMIT ? OFFSET ?
                     """,
                     params,
                 ).fetchall()
             )
+
+    def count_history(
+        self,
+        *,
+        rule_id: int | None = None,
+        status: str | None = None,
+        exhausted_only: bool = False,
+        max_retries: int = 3,
+    ) -> int:
+        clauses = ["h.status != 'baseline'"]
+        params: list[Any] = []
+        if rule_id is not None:
+            clauses.append("h.rule_id = ?")
+            params.append(int(rule_id))
+        if status and status != "all":
+            if status == "exhausted":
+                clauses.append("h.status = 'failed' AND h.retry_count >= ?")
+                params.append(int(max_retries))
+            else:
+                clauses.append("h.status = ?")
+                params.append(str(status))
+        if exhausted_only:
+            clauses.append("h.status = 'failed' AND h.retry_count >= ?")
+            params.append(int(max_retries))
+        where = " WHERE " + " AND ".join(clauses)
+        with self.db.transaction() as conn:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM rss_rule_history h {where}", params).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def reset_failed_history(self, history_id: int) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE rss_rule_history
+                SET retry_count = 0, error_msg = '', updated_at = ?
+                WHERE id = ? AND status = 'failed'
+                """,
+                (now, int(history_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM rss_rule_history WHERE id = ?", (int(history_id),)).fetchone()
+        return _row_to_dict(row)
 
     def prune_history(self, *, days: int = 90, keep_per_rule: int = 2000) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
@@ -1334,19 +1414,31 @@ class LowRatingAlertsRepo:
         *,
         cloud_path: str | None = None,
         last_error: str = "",
+        qb_cleanup_status: str | None = None,
+        cloud_cleanup_status: str | None = None,
+        drop_requested: bool | None = None,
     ) -> dict[str, Any] | None:
         now = utc_now_iso()
+        sets = ["status = ?", "last_error = ?", "updated_at = ?"]
+        params: list[Any] = [status, last_error[:300], now]
+        if cloud_path is not None:
+            sets.append("cloud_path = ?")
+            params.append(cloud_path)
+        if qb_cleanup_status is not None:
+            sets.append("qb_cleanup_status = ?")
+            params.append(str(qb_cleanup_status))
+        if cloud_cleanup_status is not None:
+            sets.append("cloud_cleanup_status = ?")
+            params.append(str(cloud_cleanup_status))
+        if drop_requested is not None:
+            sets.append("drop_requested = ?")
+            params.append(1 if drop_requested else 0)
+        params.append(int(alert_id))
         with self.db.transaction() as conn:
-            if cloud_path is not None:
-                conn.execute(
-                    "UPDATE low_rating_alerts SET status = ?, cloud_path = ?, last_error = ?, updated_at = ? WHERE id = ?",
-                    (status, cloud_path, last_error[:300], now, int(alert_id)),
-                )
-            else:
-                conn.execute(
-                    "UPDATE low_rating_alerts SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
-                    (status, last_error[:300], now, int(alert_id)),
-                )
+            conn.execute(
+                f"UPDATE low_rating_alerts SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
         return self.get(alert_id)
 
     def delete_pending_by_tmdb(self, tmdb_id: int, tmdb_kind: str = "tv") -> None:
@@ -1446,6 +1538,7 @@ class DownloadsRepo:
         include_dry_run: bool = False,
         tmdb_id: int | None = None,
         tmdb_kind: str | None = None,
+        exclude_ids: set[int] | None = None,
     ) -> dict[tuple[int, str, int, int], dict[str, Any]]:
         statuses = ("pushed", "completed", "dry_run") if include_dry_run else ("pushed", "completed")
         ph = ",".join("?" for _ in statuses)
@@ -1459,6 +1552,11 @@ class DownloadsRepo:
                 params.append(tmdb_kind)
         else:
             clauses.append("tmdb_id IS NOT NULL")
+        if exclude_ids:
+            excl_list = sorted(int(x) for x in exclude_ids)
+            excl_ph = ",".join("?" for _ in excl_list)
+            clauses.append(f"id NOT IN ({excl_ph})")
+            params.extend(excl_list)
         where = " AND ".join(clauses)
         with self.db.transaction() as conn:
             rows = _rows_to_dicts(
@@ -1547,7 +1645,7 @@ class DownloadsRepo:
     def has_download_for_tmdb(self, tmdb_id: int, tmdb_kind: str = "movie") -> bool:
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT 1 FROM download_records WHERE tmdb_id = ? AND tmdb_kind = ? AND status != 'failed' LIMIT 1",
+                "SELECT 1 FROM download_records WHERE tmdb_id = ? AND tmdb_kind = ? AND status IN ('completed', 'cleaned') LIMIT 1",
                 (int(tmdb_id), tmdb_kind),
             ).fetchone()
         return row is not None

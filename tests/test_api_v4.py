@@ -165,9 +165,14 @@ def test_v4_api_end_to_end(tmp_path: Path) -> None:
             ],
         )
 
-        # Home wall shows only unsubscribed/non-Emby 88889; 88888 auto-enrolls into Following when hotlist is off and auto_ep1_tv_donghua is enabled
+        # Home wall is read-only on GET; explicit /api/wall/sync auto-enrolls 88888 into Following
         c.settings_repo.patch("hotlist", {"enabled": False})
         c.settings_repo.patch("chase_policy", {"auto_ep1_tv_donghua": True})
+        assert c.subs_repo.get(88888, "tv") is None
+        _ = client.get("/api/wall?category=tv").json()
+        assert c.subs_repo.get(88888, "tv") is None
+        sync_res = client.post("/api/wall/sync").json()
+        assert sync_res["auto_subscribed"] >= 1
         wall = client.get("/api/wall?category=tv").json()
         assert len(wall["cards"]) == 1
         card = wall["cards"][0]

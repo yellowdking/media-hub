@@ -7,8 +7,13 @@ let followCat = "all";
 let followSearch = "";
 
 let rssSubTab = "feeds"; // feeds | rules | history
+let rssHistFilter = "all"; // all | pushed | failed | exhausted | skipped_dup
+let rssHistOffset = 0;
+const RSS_HIST_PAGE_SIZE = 50;
 let dlSubTab = "rules"; // rules | torrents | renamer | cd2
 let libSubTab = "gaps"; // gaps | conn
+let gapOffset = 0;
+const GAP_PAGE_SIZE = 100;
 
 let _cachedFeeds = [];
 let _cachedRssRules = [];
@@ -118,8 +123,22 @@ function switchHtml(idOrCls, checked, attr = "") {
   return `<label class="switch"><input type="checkbox" ${idOrCls} ${checked ? "checked" : ""} ${attr}/><span class="switch-slider"></span></label>`;
 }
 
+function fmtLocalTime(isoStr, emptyText = "-") {
+  if (!isoStr) return emptyText;
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr).replace("T", " ").slice(0, 16);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function updateModePill(mode) {
   const el = document.getElementById("sideModePill");
+  if (!el) return;
+  if (!mode || typeof mode !== "object") {
+    el.textContent = "状态未知";
+    el.className = "tag";
+    return;
+  }
   const allLive = !mode.auto_download_dry_run && !mode.qb_manager_dry_run && !mode.renamer_dry_run && !mode.cd2_cleanup_dry_run;
   const anyLive = !mode.auto_download_dry_run || !mode.qb_manager_dry_run || !mode.renamer_dry_run || !mode.cd2_cleanup_dry_run;
   if (allLive) { el.textContent = "自动运行"; el.className = "tag tag-ok"; }
@@ -157,14 +176,19 @@ function openLoginOverlay() {
     <label class="field"><span class="field-lbl">访问密码</span><input type="password" id="loginPw" onkeydown="if(event.key==='Enter')submitLogin()" /></label>
     <button class="btn btn-primary" onclick="submitLogin()">登录</button>
   `);
+  setTimeout(() => document.getElementById("loginPw")?.focus(), 50);
 }
 
 async function submitLogin() {
   const pw = document.getElementById("loginPw")?.value || "";
-  await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
-  closeDrawer();
-  toast("登录成功");
-  renderCurrentView();
+  try {
+    await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
+    closeDrawer();
+    toast("登录成功");
+    await bootApp();
+  } catch (err) {
+    toast(err.message || "登录失败");
+  }
 }
 
 async function doLogout() {
@@ -1387,9 +1411,23 @@ async function openLowRatingDrawer() {
     const scoreTxt = it.douban_rating > 0 ? `豆瓣 ${Number(it.douban_rating).toFixed(1)}` : "低分";
     const epTag = it.emby_ep_count > 0 ? `<span class="tag">Emby ${it.emby_ep_count} 集</span>` : "";
     const pathHtml = it.cloud_path
-      ? `<div class="mono muted" style="font-size:11px;margin:4px 0 8px;word-break:break-all">${esc(it.cloud_path)}</div>`
-      : (!it.media_library_dir ? `<div class="muted" style="font-size:11px;margin:4px 0 8px">未配置媒体库目录</div>` : "");
-    const errHtml = it.last_error ? `<div class="tag tag-err" style="margin-bottom:8px">${esc(it.last_error)}</div>` : "";
+      ? `<div class="mono muted" style="font-size:11px;margin:4px 0 6px;word-break:break-all">${esc(it.cloud_path)}</div>`
+      : (!it.media_library_dir ? `<div class="muted" style="font-size:11px;margin:4px 0 6px">未配置媒体库目录</div>` : "");
+    const errHtml = it.last_error ? `<div class="tag tag-err" style="margin-bottom:6px">${esc(it.last_error)}</div>` : "";
+    const qbDone = it.drop_requested && it.qb_cleanup_status === "done";
+    const cloudDone = it.drop_requested && it.cloud_cleanup_status === "done";
+    const defQb = !qbDone && it.delete_qb_default !== false;
+    const defCloud = !cloudDone && !!it.cloud_path;
+    const scopeHtml = `
+      <div class="row" style="gap:10px;margin:6px 0 8px;font-size:12px">
+        <label class="row" style="gap:4px"><input type="checkbox" id="lrQb_${it.id}" ${defQb ? "checked" : ""} ${qbDone ? "disabled" : ""} onchange="syncLrQbFiles(${it.id})" /><span>删 qB 任务${qbDone ? "（已完成）" : ""}</span></label>
+        <label class="row" style="gap:4px"><input type="checkbox" id="lrQbFiles_${it.id}" ${defQb ? "checked" : ""} ${!defQb || qbDone ? "disabled" : ""} /><span>含本地文件</span></label>
+        <label class="row" style="gap:4px"><input type="checkbox" id="lrCloud_${it.id}" ${defCloud ? "checked" : ""} ${cloudDone || !it.cloud_path ? "disabled" : ""} /><span>删网盘目录${cloudDone ? "（已完成）" : ""}</span></label>
+      </div>
+    `;
+    const primaryBtn = it.drop_requested
+      ? `<button class="btn btn-xs btn-danger" onclick="dropLowRatingItem(${it.id}, true)">重试清理</button>`
+      : `<button class="btn btn-xs btn-danger" onclick="dropLowRatingItem(${it.id}, true)">弃剧并清理</button>`;
     return `
       <div class="cand-card">
         <div class="row" style="align-items:flex-start;gap:10px;flex-wrap:nowrap">
@@ -1399,14 +1437,15 @@ async function openLowRatingDrawer() {
               <strong>${esc(it.title)}</strong>
               <span class="tag tag-err">${esc(scoreTxt)}</span>
             </div>
-            <div class="row" style="gap:6px;margin-bottom:6px">
+            <div class="row" style="gap:6px;margin-bottom:4px">
               <span class="tag mono">tmdb=${it.tmdb_id}</span>
               ${epTag}
             </div>
             ${pathHtml}
             ${errHtml}
+            ${scopeHtml}
             <div class="row" style="gap:6px">
-              <button class="btn btn-xs btn-danger" onclick="dropLowRatingItem(${it.id}, true)">弃剧并删盘</button>
+              ${primaryBtn}
               <button class="btn btn-xs" onclick="dropLowRatingItem(${it.id}, false)">仅弃剧</button>
               <button class="btn btn-xs" onclick="keepLowRatingItem(${it.id})">保留</button>
             </div>
@@ -1418,20 +1457,38 @@ async function openLowRatingDrawer() {
   openDrawer("低分剧集", rows || `<div class="muted">暂无低分剧集</div>`);
 }
 
-async function dropLowRatingItem(alertId, deleteCloud) {
+function syncLrQbFiles(alertId) {
+  const qbEl = document.getElementById(`lrQb_${alertId}`);
+  const fEl = document.getElementById(`lrQbFiles_${alertId}`);
+  if (!qbEl || !fEl) return;
+  if (!qbEl.checked) {
+    fEl.checked = false;
+    fEl.disabled = true;
+  } else {
+    fEl.disabled = false;
+  }
+}
+
+async function dropLowRatingItem(alertId, withCleanup) {
   const it = (window._lowRatingCache || []).find((x) => x.id === alertId);
   const title = it?.title || `#${alertId}`;
-  if (deleteCloud) {
+  let payload;
+  if (withCleanup) {
+    const deleteQb = !!document.getElementById(`lrQb_${alertId}`)?.checked;
+    const deleteQbFiles = deleteQb && !!document.getElementById(`lrQbFiles_${alertId}`)?.checked;
+    const deleteCloud = !!document.getElementById(`lrCloud_${alertId}`)?.checked;
     const parts = [`确认弃剧《${title}》`];
-    if (it?.cloud_path) parts.push(`删除网盘目录：${it.cloud_path}`);
-    if (it?.delete_qb_default !== false) parts.push("同时删除 qB 对应追更任务");
+    if (deleteQb) parts.push(deleteQbFiles ? "删除 qB 任务及本地文件" : "仅删除 qB 任务（保留本地文件）");
+    if (deleteCloud && it?.cloud_path) parts.push(`删除网盘目录：${it.cloud_path}`);
     if (!confirm(parts.join("\n"))) return;
+    payload = { delete_cloud: deleteCloud, delete_qb: deleteQb, delete_qb_files: deleteQbFiles };
   } else {
-    if (!confirm(`确认取消《${title}》追更？`)) return;
+    if (!confirm(`确认仅取消《${title}》追更？（不删除任务和文件）`)) return;
+    payload = { delete_cloud: false, delete_qb: false, delete_qb_files: false };
   }
   const r = await api(`/api/wall/low-rating/${alertId}/drop`, {
     method: "POST",
-    body: JSON.stringify({ delete_cloud: deleteCloud }),
+    body: JSON.stringify(payload),
   });
   if (!r.ok) {
     toast((r.errors || []).join("；") || r.cloud_error || "清理未完全成功");
@@ -1696,7 +1753,7 @@ async function renderRssView() {
       <div class="row">
         <button class="btn" onclick="setAllFeedsProxy(true)">全开代理</button>
         <button class="btn" onclick="setAllFeedsProxy(false)">全直连</button>
-        <button class="btn" onclick="pollAllFeedsNow()">全部抓取</button>
+        <button class="btn" onclick="pollAllFeedsNow()">抓取并执行</button>
         <button class="btn btn-primary" onclick="openFeedDrawer(null)">新增订阅源</button>
       </div>
     `;
@@ -1725,7 +1782,7 @@ async function renderRssView() {
             <label class="row" style="gap:5px"><span>启用</span>${switchHtml("", f.enabled, `onchange="toggleFeedEnabled(${f.id}, this.checked)"`)}</label>
           </div>
           <div class="rss-card-actions">
-            <button class="btn btn-xs" style="flex:1" onclick="pollOneFeed(${f.id})">抓取</button>
+            <button class="btn btn-xs" style="flex:1" onclick="pollOneFeed(${f.id})">抓取并执行</button>
             <button class="btn btn-xs" onclick="openRssRuleDrawer(null, ${f.id})">+规则</button>
             <button class="btn btn-xs" onclick="openFeedDrawer(${f.id})">编辑</button>
             <button class="btn btn-xs btn-danger" onclick="delFeed(${f.id})">删除</button>
@@ -1793,32 +1850,75 @@ async function renderRssView() {
   }
 
   document.getElementById("topbarActions").innerHTML = `<button class="btn" onclick="renderRssView()">刷新</button>`;
-  const hist = await api("/api/rss/rule-history?limit=100");
+  const hq = new URLSearchParams({
+    limit: String(RSS_HIST_PAGE_SIZE),
+    offset: String(rssHistOffset),
+    with_meta: "true",
+  });
+  if (rssHistFilter !== "all") hq.set("status", rssHistFilter);
+  const histRes = await api(`/api/rss/rule-history?${hq.toString()}`);
+  const hist = histRes.items || [];
+  const histTotal = Number(histRes.total || hist.length);
   const stMap = { pushed: ["已推送", "tag-ok"], dry_run: ["观察命中", "tag-warn"], skipped_dup: ["重复跳过", ""], failed: ["失败", "tag-err"] };
+  const filterTabs = [
+    ["all", "全部"],
+    ["pushed", "已推送"],
+    ["failed", "失败"],
+    ["exhausted", "重试耗尽"],
+    ["skipped_dup", "重复跳过"],
+  ].map(([k, lbl]) => `<span class="pill ${rssHistFilter === k ? "active" : ""}" onclick="setRssHistFilter('${k}')">${lbl}</span>`).join("");
+
   const histRows = hist.map((h) => {
     const [stLbl, stCls] = stMap[h.status] || [h.status, ""];
-    const tStr = String(h.updated_at || h.created_at || "").replace("T", " ").slice(0, 16);
+    const rawIso = h.updated_at || h.created_at || "";
+    const tStr = fmtLocalTime(rawIso);
     const szTxt = h.enclosure_bytes > 0 ? ` · ${(h.enclosure_bytes / (1024 ** 3)).toFixed(2)}GB` : "";
+    const retryInfo = h.status === "failed" ? ` (${h.retry_count || 0}次)` : "";
+    const errLine = h.error_msg ? `<div class="muted" style="font-size:11px;margin-top:2px;max-width:440px;white-space:normal">${esc(h.error_msg)}</div>` : "";
+    const opHtml = h.status === "failed"
+      ? `<button class="btn btn-xs" onclick="retryRssHistoryItem(${h.id})">重置重试</button>`
+      : `<span class="muted">-</span>`;
     return `<tr>
-      <td class="mono muted nowrap">${esc(tStr)}</td>
+      <td class="mono muted nowrap" title="${esc(rawIso)}">${esc(tStr)}</td>
       <td class="nowrap"><span class="tag">${esc(h.rule_name || "-")}</span></td>
-      <td class="mono" style="max-width:440px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(h.raw_title)}">${esc(h.raw_title)}<span class="muted">${esc(szTxt)}</span></td>
+      <td class="mono" style="max-width:440px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(h.raw_title)}">${esc(h.raw_title)}<span class="muted">${esc(szTxt)}</span>${errLine}</td>
       <td class="nowrap"><span class="tag">${esc(h.qb_client || "-")}</span> ${h.category ? `<span class="tag">${esc(h.category)}</span>` : ""}</td>
-      <td class="nowrap"><span class="tag ${stCls}" title="${esc(h.error_msg || "")}">${esc(stLbl)}</span></td>
+      <td class="nowrap"><span class="tag ${stCls}" title="${esc(h.error_msg || "")}">${esc(stLbl + retryInfo)}</span></td>
+      <td class="nowrap">${opHtml}</td>
     </tr>`;
-  }).join("") || `<tr><td colspan="5" class="empty">暂无推送记录</td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="empty">暂无推送记录</td></tr>`;
+
+  const pagerHtml = histTotal > RSS_HIST_PAGE_SIZE ? `
+    <div class="row" style="justify-content:space-between;padding:10px 14px;border-top:1px solid var(--border)">
+      <span class="muted" style="font-size:12px">显示 ${rssHistOffset + 1}-${rssHistOffset + hist.length} / 共 ${histTotal} 条</span>
+      <div class="row" style="gap:6px">
+        <button class="btn btn-xs" ${rssHistOffset <= 0 ? "disabled" : ""} onclick="pageRssHist(-1)">上一页</button>
+        <button class="btn btn-xs" ${!histRes.has_more ? "disabled" : ""} onclick="pageRssHist(1)">下一页</button>
+      </div>
+    </div>
+  ` : `<div class="row" style="padding:8px 14px;border-top:1px solid var(--border)"><span class="muted" style="font-size:12px">共 ${histTotal} 条</span></div>`;
 
   document.getElementById("viewContent").innerHTML = `
     ${subSeg}
     <div class="panel">
+      <div class="panel-head"><div class="row" style="gap:6px">${filterTabs}</div></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>时间</th><th>规则</th><th>标题</th><th>目标</th><th>状态</th></tr></thead>
+          <thead><tr><th>时间</th><th>规则</th><th>标题</th><th>目标</th><th>状态</th><th class="nowrap">操作</th></tr></thead>
           <tbody>${histRows}</tbody>
         </table>
       </div>
+      ${pagerHtml}
     </div>
   `;
+}
+
+function setRssHistFilter(f) { rssHistFilter = f; rssHistOffset = 0; renderRssView(); }
+function pageRssHist(dir) { rssHistOffset = Math.max(0, rssHistOffset + dir * RSS_HIST_PAGE_SIZE); renderRssView(); }
+async function retryRssHistoryItem(id) {
+  await api(`/api/rss/rule-history/${id}/retry`, { method: "POST" });
+  toast("已重置重试次数");
+  renderRssView();
 }
 
 function openFeedDrawer(feedId) {
@@ -1891,12 +1991,25 @@ async function refreshFeedIcon(id) {
   renderRssView();
 }
 async function pollOneFeed(id) {
-  try { const r = await api(`/api/rss/feeds/${id}/poll`, { method: "POST" }); toast(`${r.feed}：${r.fetched} 条`); renderRssView(); }
-  catch (err) { toast(err.message); }
+  try {
+    const r = await api(`/api/rss/feeds/${id}/poll`, { method: "POST" });
+    const pushed = (r.auto_download?.pushed || 0) + (r.auto_download?.upgraded || 0) + (r.rss_rules?.pushed || 0);
+    const failed = (r.auto_download?.errors?.length || 0) + (r.rss_rules?.failed || 0);
+    const parts = [`${r.feed}：${r.fetched} 条`];
+    if (pushed > 0) parts.push(`推送 ${pushed}`);
+    if (failed > 0) parts.push(`失败 ${failed}`);
+    toast(parts.join(" · "));
+    renderRssView();
+  } catch (err) { toast(err.message); }
 }
 async function pollAllFeedsNow() {
   const r = await api("/api/rss/poll-all", { method: "POST" });
-  toast(`已抓取 ${r.feeds_polled} 站（共 ${r.fetched_total} 条，冷却跳过 ${r.skipped_cooldown}）`);
+  const pushed = (r.auto_download?.pushed || 0) + (r.auto_download?.upgraded || 0) + (r.rss_rules?.pushed || 0);
+  const failed = (r.errors?.length || 0) + (r.auto_download?.errors?.length || 0) + (r.rss_rules?.failed || 0);
+  const parts = [`已抓取 ${r.feeds_polled} 站（${r.fetched_total} 条）`];
+  if (pushed > 0) parts.push(`推送 ${pushed}`);
+  if (failed > 0) parts.push(`失败 ${failed}`);
+  toast(parts.join(" · "));
   renderRssView();
 }
 async function toggleFeedChase(id, fc) { await api(`/api/rss/feeds/${id}`, { method: "PATCH", body: JSON.stringify({ for_chase: fc }) }); }
@@ -3242,13 +3355,17 @@ async function renderLibraryView() {
   const jobRows = (ov.jobs || []).map((j) => {
     const cls = j.last_status === "ok" ? "tag-ok" : j.last_status === "error" ? "tag-err" : j.last_status === "warn" ? "tag-warn" : "";
     const errLine = j.last_error ? `<div class="muted" style="font-size:11px;margin-top:2px;max-width:340px;word-break:break-all">${esc(j.last_error)}</div>` : "";
+    const opHtml = j.manual_triggerable === false
+      ? `<span class="muted">定时</span>`
+      : `<button class="btn btn-xs" data-job="${esc(j.name)}" onclick="runLibJob(this.dataset.job)">执行</button>`;
     return `
       <tr>
         <td>${esc(JOB_NAMES[j.name] || j.name)}</td>
         <td class="nowrap">${j.interval_seconds} 秒</td>
         <td><span class="tag ${cls}">${j.running ? "运行中" : esc(j.last_status || "等待")}</span>${errLine}</td>
-        <td class="mono muted nowrap">${esc((j.last_run_at || "-").replace("T", " ").slice(0, 16))}</td>
-        <td class="nowrap"><button class="btn btn-xs" data-job="${esc(j.name)}" onclick="runLibJob(this.dataset.job)">执行</button></td>
+        <td class="mono muted nowrap" title="${esc(j.last_run_at || "")}">${esc(fmtLocalTime(j.last_run_at, "未运行"))}</td>
+        <td class="mono muted nowrap" title="${esc(j.last_success_at || "")}">${esc(fmtLocalTime(j.last_success_at, "-"))}</td>
+        <td class="nowrap">${opHtml}</td>
       </tr>
     `;
   }).join("");
@@ -3269,13 +3386,14 @@ async function renderLibraryView() {
         <div class="panel-body">
           <label class="field"><span class="field-lbl">Emby 地址</span><input id="cEmbyUrl" value="${esc(st.emby.url || "")}" placeholder="http://127.0.0.1:8096" /></label>
           <label class="field"><span class="field-lbl">Emby API Key (${esc(st.emby.api_key_masked || "未配置")})</span><input id="cEmbyKey" placeholder="${st.emby.has_api_key ? "留空不改" : ""}" /></label>
+          <label class="field"><span class="field-lbl">同步间隔（分钟，最小 5）</span><input type="number" min="5" id="cEmbyInt" value="${Number(st.emby.sync_interval_minutes || 15)}" /></label>
         </div>
       </div>
     </div>
 
     <div class="panel">
       <div class="panel-head"><h3 class="panel-title">后台调度</h3></div>
-      <div class="table-wrap"><table><thead><tr><th>任务</th><th class="nowrap">周期</th><th class="nowrap">状态</th><th class="nowrap">上次运行</th><th class="nowrap">操作</th></tr></thead><tbody>${jobRows}</tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>任务</th><th class="nowrap">周期</th><th class="nowrap">状态</th><th class="nowrap">上次检查</th><th class="nowrap">上次成功</th><th class="nowrap">操作</th></tr></thead><tbody>${jobRows}</tbody></table></div>
     </div>
   `;
 }
@@ -3288,7 +3406,15 @@ async function refreshGapsTable() {
   const onlyRss = document.getElementById("gapOnlyRssPill")?.classList.contains("active") ?? false;
   const includeIgnored = document.getElementById("gapShowIgnoredPill")?.classList.contains("active") ?? false;
   const search = document.getElementById("gapSearchInput")?.value || "";
-  const q = new URLSearchParams({ library_codes: libs, only_missing: String(onlyMissing), only_in_rss: String(onlyRss), include_ignored: String(includeIgnored), search });
+  const q = new URLSearchParams({
+    library_codes: libs,
+    only_missing: String(onlyMissing),
+    only_in_rss: String(onlyRss),
+    include_ignored: String(includeIgnored),
+    search,
+    limit: String(GAP_PAGE_SIZE),
+    offset: String(gapOffset),
+  });
   const data = await api(`/api/library/gaps/report?${q.toString()}`);
 
   document.getElementById("gapLibPills").innerHTML = (data.libraries || []).map((l) =>
@@ -3328,11 +3454,23 @@ async function refreshGapsTable() {
       <td class="nowrap">${opBtn}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="6" class="empty">暂无缺集记录</td></tr>`;
-  document.getElementById("gapTableWrap").innerHTML = `<table><thead><tr><th>剧名</th><th>媒体库</th><th>入库进度</th><th>缺失集数</th><th>RSS 补全</th><th class="nowrap">操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+  const totalItems = Number(data.total_items ?? (data.items || []).length);
+  const gapPager = totalItems > GAP_PAGE_SIZE ? `
+    <div class="row" style="justify-content:space-between;padding:10px 14px;border-top:1px solid var(--border)">
+      <span class="muted" style="font-size:12px">显示 ${gapOffset + 1}-${gapOffset + (data.items || []).length} / 共 ${totalItems} 部</span>
+      <div class="row" style="gap:6px">
+        <button class="btn btn-xs" ${gapOffset <= 0 ? "disabled" : ""} onclick="pageGaps(-1)">上一页</button>
+        <button class="btn btn-xs" ${!data.has_more ? "disabled" : ""} onclick="pageGaps(1)">下一页</button>
+      </div>
+    </div>
+  ` : "";
+  document.getElementById("gapTableWrap").innerHTML = `<table><thead><tr><th>剧名</th><th>媒体库</th><th>入库进度</th><th>缺失集数</th><th>RSS 补全</th><th class="nowrap">操作</th></tr></thead><tbody>${rows}</tbody></table>${gapPager}`;
 }
 
-function toggleGapFlag(id) { document.getElementById(id).classList.toggle("active"); refreshGapsTable(); }
+function pageGaps(dir) { gapOffset = Math.max(0, gapOffset + dir * GAP_PAGE_SIZE); refreshGapsTable(); }
+function toggleGapFlag(id) { document.getElementById(id).classList.toggle("active"); gapOffset = 0; refreshGapsTable(); }
 async function toggleGapLib(code) {
+  gapOffset = 0;
   if (_gapLibs.has(code)) _gapLibs.delete(code);
   else _gapLibs.add(code);
   try {
@@ -3380,11 +3518,30 @@ function syncGapProgressBar(prog) {
     if (!_gapPollTimer) {
       _gapPollTimer = setInterval(async () => {
         if (currentView !== "library" || libSubTab !== "gaps") { clearInterval(_gapPollTimer); _gapPollTimer = null; return; }
-        const p = await api("/api/library/gaps/scan-progress");
-        syncGapProgressBar(p);
-        if (!p.running) { clearInterval(_gapPollTimer); _gapPollTimer = null; toast(`扫描完成 · 核对 ${p.synced || 0} 部${p.skipped_completed ? ` · 免扫 ${p.skipped_completed} 部` : ""}`); refreshGapsTable(); }
+        try {
+          const p = await api("/api/library/gaps/scan-progress");
+          syncGapProgressBar(p);
+          if (!p.running) {
+            clearInterval(_gapPollTimer);
+            _gapPollTimer = null;
+            if (p.status === "error") toast(`扫描失败：${p.error || "未知错误"}`);
+            else if (p.status === "skipped") toast(p.error || "未执行扫描");
+            else if (p.status === "partial") toast(`扫描部分完成 · 核对 ${p.synced || 0} 部 · 失败 ${p.errors || 0} 部`);
+            else toast(`扫描完成 · 核对 ${p.synced || 0} 部${p.skipped_completed ? ` · 免扫 ${p.skipped_completed} 部` : ""}`);
+            refreshGapsTable();
+          }
+        } catch (err) {
+          clearInterval(_gapPollTimer);
+          _gapPollTimer = null;
+          toast(`扫描进度查询失败：${err.message}`);
+        }
       }, 1800);
     }
+  } else if (prog.status === "error" || prog.status === "partial" || prog.status === "skipped") {
+    wrap.classList.remove("hidden");
+    document.getElementById("gapProgressTxt").textContent = prog.error || (prog.status === "error" ? "扫描失败" : "扫描未完全成功");
+    document.getElementById("gapProgressPct").textContent = prog.status === "partial" ? `成功 ${prog.synced || 0} · 失败 ${prog.errors || 0}` : "";
+    document.getElementById("gapProgressFill").style.width = prog.status === "partial" ? "100%" : "0%";
   } else wrap.classList.add("hidden");
 }
 
@@ -3392,7 +3549,10 @@ async function saveLibSettings() {
   const body = {
     proxy: { url: document.getElementById("cProxyUrl").value.trim() },
     tmdb: {},
-    emby: { url: document.getElementById("cEmbyUrl").value.trim() },
+    emby: {
+      url: document.getElementById("cEmbyUrl").value.trim(),
+      sync_interval_minutes: Math.max(5, Number(document.getElementById("cEmbyInt")?.value || 15)),
+    },
   };
   const tk = document.getElementById("cTmdbKey").value.trim(); if (tk) body.tmdb.api_key = tk;
   const ek = document.getElementById("cEmbyKey").value.trim(); if (ek) body.emby.api_key = ek;
@@ -3438,13 +3598,17 @@ async function bootApp() {
       return;
     }
     try {
-      const pol = await api("/api/wall/chase-policy");
-      _syncCachedDvDefault(pol);
+      const [pol, ov] = await Promise.all([
+        api("/api/wall/chase-policy").catch(() => null),
+        api("/api/library/overview").catch(() => null),
+      ]);
+      if (pol) _syncCachedDvDefault(pol);
+      updateModePill(ov?.mode || null);
     } catch {
-      /* ignore */
+      updateModePill(null);
     }
   } catch {
-    /* ignore */
+    updateModePill(null);
   }
   switchView(currentView);
 }

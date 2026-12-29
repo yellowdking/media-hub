@@ -135,6 +135,9 @@ CREATE TABLE IF NOT EXISTS low_rating_alerts (
     cloud_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'dropped', 'kept')),
     last_error TEXT NOT NULL DEFAULT '',
+    qb_cleanup_status TEXT NOT NULL DEFAULT 'pending',
+    cloud_cleanup_status TEXT NOT NULL DEFAULT 'pending',
+    drop_requested INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(tmdb_id, tmdb_kind)

@@ -1,5 +1,7 @@
 """Episode offset auto-calc and global -[tmdb=ID] tag renamer tests."""
 
+from pathlib import Path
+
 from app.domain.models import RenameRuleConfig
 from app.domain.renamer_logic import (
     append_tmdb_tag_to_filename,
@@ -143,3 +145,50 @@ def test_plan_qb_torrent_renames_combined_and_idempotent() -> None:
         append_tmdb_tag_to_filename("Anime.S01E01.2026.1080p-Demo-Studio.mkv", 12345, tag_style="replace_group")
         == "Anime.S01E01.2026.1080p-[tmdb=12345].mkv"
     )
+
+
+
+def test_execute_ops_missing_source_and_target_conflict(tmp_path: Path) -> None:
+    from app.container import build_container
+    from app.db.connection import Database
+
+    db = Database(tmp_path / "renamer_ops.db")
+    svc = build_container(db, data_dir=tmp_path).renamer_service
+
+    # 1. Source missing and target absent -> failed=1, executed=0
+    src_miss = tmp_path / "missing.mkv"
+    dst_miss = tmp_path / "missing-[tmdb=1].mkv"
+    ex1, fl1, ops1 = svc._execute_ops(
+        [{"old_path": str(src_miss), "new_path": str(dst_miss), "is_dir": False}],
+        rule_id=None,
+        rule_name="test",
+        use_qb_api_first=False,
+        dry_run=False,
+    )
+    assert ex1 == 0 and fl1 == 1 and ops1[0]["outcome"] == "failed"
+
+    # 2. Source missing but target already exists -> already_done, executed=0, failed=0
+    dst_done = tmp_path / "already-[tmdb=2].mkv"
+    dst_done.write_bytes(b"ok")
+    ex2, fl2, ops2 = svc._execute_ops(
+        [{"old_path": str(tmp_path / "already.mkv"), "new_path": str(dst_done), "is_dir": False}],
+        rule_id=None,
+        rule_name="test",
+        use_qb_api_first=False,
+        dry_run=False,
+    )
+    assert ex2 == 0 and fl2 == 0 and ops2[0]["outcome"] == "already_done"
+
+    # 3. Source and target both exist -> target conflict failed=1 without overwriting target
+    src_cf = tmp_path / "cf.mkv"
+    dst_cf = tmp_path / "cf-[tmdb=3].mkv"
+    src_cf.write_bytes(b"src")
+    dst_cf.write_bytes(b"dst")
+    ex3, fl3, ops3 = svc._execute_ops(
+        [{"old_path": str(src_cf), "new_path": str(dst_cf), "is_dir": False}],
+        rule_id=None,
+        rule_name="test",
+        use_qb_api_first=False,
+        dry_run=False,
+    )
+    assert ex3 == 0 and fl3 == 1 and dst_cf.read_bytes() == b"dst"

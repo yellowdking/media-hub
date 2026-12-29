@@ -101,7 +101,11 @@ def create_app(*, db_path: Path | None = None, start_scheduler: bool = True) -> 
             and not request.headers.get("x-forwarded-for", "").strip()
             and bool(request.client and request.client.host in ("127.0.0.1", "::1", "localhost", "testclient"))
         )
-        if auth_pw and path.startswith("/api/") and path not in _AUTH_EXEMPT_PATHS and not is_local_hook:
+        is_protected_path = (
+            (path.startswith("/api/") and path not in _AUTH_EXEMPT_PATHS and not is_local_hook)
+            or path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc")
+        )
+        if auth_pw and is_protected_path:
             cookie_tok = request.cookies.get("mh_session", "")
             bearer = ""
             auth_hdr = request.headers.get("Authorization", "")

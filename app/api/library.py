@@ -34,6 +34,12 @@ def _validate_url(url: str, *, allowed_schemes: tuple[str, ...], label: str) -> 
     return raw
 
 
+def _require_strict_bool(val: Any, field_name: str) -> bool:
+    if not isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"{field_name} 必须为布尔值")
+    return val
+
+
 def _mask_secret(val: str) -> str:
     if not val:
         return ""
@@ -235,16 +241,20 @@ def update_mode(payload: ModePatch, request: Request) -> dict[str, Any]:
 @router.post("/trigger/{job_name}")
 async def trigger_job(job_name: str, request: Request) -> dict[str, Any]:
     c = request.app.state.container
-    valid = {"emby_sync", "rss_poll", "qb_manager", "renamer", "cd2_cleanup", "upgrade_cleanup", "hotlist_sync", "gap_scan"}
-    if job_name not in valid:
-        raise HTTPException(status_code=404, detail="未知任务")
-    try:
-        if job_name == "gap_scan":
+    if job_name == "gap_scan":
+        try:
             res = await asyncio.to_thread(c.library_service.scan_missing_episodes)
-        else:
-            if job_name == "hotlist_sync":
-                c.hotlist_service.force_next_run = True
-            res = await c.scheduler.run_now(job_name)
+            return {"ok": True, "result": res}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not c.scheduler.has_job(job_name):
+        raise HTTPException(status_code=404, detail="未知任务")
+    if not c.scheduler.can_trigger(job_name):
+        raise HTTPException(status_code=400, detail="该任务仅支持后台定时执行")
+    try:
+        if job_name == "hotlist_sync":
+            c.hotlist_service.force_next_run = True
+        res = await c.scheduler.run_now(job_name)
         return {"ok": True, "result": res}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -315,25 +325,35 @@ def download_db_backup(request: Request) -> FileResponse:
 
 @router.put("/settings")
 def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[str, Any]:
-    sr = request.app.state.container.settings_repo
+    c = request.app.state.container
+    sr = c.settings_repo
+    pending_writes: dict[str, dict[str, Any]] = {}
+    new_emby_interval_mins: int | None = None
+
     if payload.proxy is not None:
+        if not isinstance(payload.proxy, dict):
+            raise HTTPException(status_code=400, detail="proxy 配置格式无效")
         p_url = _validate_url(
             str(payload.proxy.get("url") or ""),
             allowed_schemes=("http", "https", "socks5", "socks5h"),
             label="全局代理地址",
         )
-        sr.set("proxy", {"url": p_url})
+        pending_writes["proxy"] = {"url": p_url}
 
     if payload.tmdb is not None:
+        if not isinstance(payload.tmdb, dict):
+            raise HTTPException(status_code=400, detail="tmdb 配置格式无效")
         cur = sr.get("tmdb")
         new_key = (payload.tmdb.get("api_key") or "").strip()
         if new_key and "***" not in new_key:
             cur["api_key"] = new_key
         if "language" in payload.tmdb:
             cur["language"] = (payload.tmdb["language"] or "zh-CN").strip()
-        sr.set("tmdb", cur)
+        pending_writes["tmdb"] = cur
 
     if payload.emby is not None:
+        if not isinstance(payload.emby, dict):
+            raise HTTPException(status_code=400, detail="emby 配置格式无效")
         cur = sr.get("emby")
         new_key = (payload.emby.get("api_key") or "").strip()
         if new_key and "***" not in new_key:
@@ -346,16 +366,26 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
             )
             cur["url"] = e_url.rstrip("/")
         if "sync_interval_minutes" in payload.emby:
-            cur["sync_interval_minutes"] = max(5, int(payload.emby["sync_interval_minutes"]))
-        sr.set("emby", cur)
+            raw_int = payload.emby["sync_interval_minutes"]
+            if isinstance(raw_int, bool):
+                raise HTTPException(status_code=400, detail="sync_interval_minutes 必须为整数")
+            try:
+                mins = max(5, int(raw_int))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="sync_interval_minutes 格式无效") from exc
+            cur["sync_interval_minutes"] = mins
+            new_emby_interval_mins = mins
+        pending_writes["emby"] = cur
 
     if payload.clouddrive2 is not None:
+        if not isinstance(payload.clouddrive2, dict):
+            raise HTTPException(status_code=400, detail="clouddrive2 配置格式无效")
         cur = sr.get("clouddrive2")
         new_tok = (payload.clouddrive2.get("api_token") or "").strip()
         if new_tok and "***" not in new_tok:
             cur["api_token"] = new_tok
         if "enabled" in payload.clouddrive2:
-            cur["enabled"] = bool(payload.clouddrive2["enabled"])
+            cur["enabled"] = _require_strict_bool(payload.clouddrive2["enabled"], "clouddrive2.enabled")
         if "url" in payload.clouddrive2:
             c_url = _validate_url(
                 str(payload.clouddrive2["url"] or ""),
@@ -370,7 +400,7 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
                     "cloud_prefix": "/" + str(m.get("cloud_prefix") or "").replace("\\", "/").strip("/"),
                 }
                 for m in payload.clouddrive2["path_mappings"]
-                if m.get("local_prefix") and m.get("cloud_prefix")
+                if isinstance(m, dict) and m.get("local_prefix") and m.get("cloud_prefix")
             ]
         if "cleanup_targets" in payload.clouddrive2 and isinstance(payload.clouddrive2["cleanup_targets"], list):
             seen_targets: set[tuple[str, str]] = set()
@@ -388,13 +418,28 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
                     clean_targets.append({"client_name": cn, "category": cat})
             cur["cleanup_targets"] = clean_targets
         if "require_seeding_stopped" in payload.clouddrive2:
-            cur["require_seeding_stopped"] = bool(payload.clouddrive2["require_seeding_stopped"])
+            cur["require_seeding_stopped"] = _require_strict_bool(
+                payload.clouddrive2["require_seeding_stopped"],
+                "clouddrive2.require_seeding_stopped",
+            )
         if "min_completed_minutes" in payload.clouddrive2:
-            cur["min_completed_minutes"] = max(0, int(payload.clouddrive2["min_completed_minutes"]))
+            raw_min = payload.clouddrive2["min_completed_minutes"]
+            if isinstance(raw_min, bool):
+                raise HTTPException(status_code=400, detail="clouddrive2.min_completed_minutes 必须为整数")
+            try:
+                cur["min_completed_minutes"] = max(0, int(raw_min))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="clouddrive2.min_completed_minutes 格式无效") from exc
         if "delete_files" in payload.clouddrive2:
-            cur["delete_files"] = bool(payload.clouddrive2["delete_files"])
+            cur["delete_files"] = _require_strict_bool(
+                payload.clouddrive2["delete_files"],
+                "clouddrive2.delete_files",
+            )
         if "low_rating_enabled" in payload.clouddrive2:
-            cur["low_rating_enabled"] = bool(payload.clouddrive2["low_rating_enabled"])
+            cur["low_rating_enabled"] = _require_strict_bool(
+                payload.clouddrive2["low_rating_enabled"],
+                "clouddrive2.low_rating_enabled",
+            )
         if "media_library_dir" in payload.clouddrive2:
             raw_dir = str(payload.clouddrive2.get("media_library_dir") or "").strip()
             if not raw_dir:
@@ -408,6 +453,8 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
             raw_score = payload.clouddrive2.get("low_rating_min_score")
             if raw_score is None or str(raw_score).strip() == "":
                 cur["low_rating_min_score"] = None
+            elif isinstance(raw_score, bool):
+                raise HTTPException(status_code=400, detail="最低评分格式无效")
             else:
                 try:
                     sc = float(raw_score)
@@ -415,8 +462,15 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
                     raise HTTPException(status_code=400, detail="最低评分格式无效") from exc
                 cur["low_rating_min_score"] = None if sc <= 0 else round(max(1.0, min(9.5, sc)), 1)
         if "low_rating_delete_qb" in payload.clouddrive2:
-            cur["low_rating_delete_qb"] = bool(payload.clouddrive2["low_rating_delete_qb"])
-        sr.set("clouddrive2", cur)
+            cur["low_rating_delete_qb"] = _require_strict_bool(
+                payload.clouddrive2["low_rating_delete_qb"],
+                "clouddrive2.low_rating_delete_qb",
+            )
+        pending_writes["clouddrive2"] = cur
+
+    sr.set_many(pending_writes)
+    if new_emby_interval_mins is not None:
+        c.scheduler.set_interval("emby_sync", new_emby_interval_mins * 60)
 
     return get_settings_view(request)
 
@@ -544,17 +598,36 @@ async def trigger_tmdb_scan(payload: ScanTmdbReq, request: Request) -> dict[str,
     c = request.app.state.container
     if not c.library_service.prime_scan():
         return {"started": False, "already_running": True, "scan_progress": dict(c.library_service.scan_progress)}
-    try:
-        asyncio.create_task(
-            asyncio.to_thread(
+
+    async def _run_scan_bg() -> None:
+        try:
+            await asyncio.to_thread(
                 c.library_service.scan_missing_episodes,
                 library_codes=payload.library_codes,
                 status_filter=payload.status,
                 force_refresh=payload.force_refresh,
             )
+        except Exception as exc:
+            c.library_service.scan_progress.update(
+                {
+                    "running": False,
+                    "status": "error",
+                    "error": str(exc)[:240],
+                    "current": "",
+                }
+            )
+
+    try:
+        asyncio.create_task(_run_scan_bg())
+    except Exception as exc:
+        c.library_service.scan_progress.update(
+            {
+                "running": False,
+                "status": "error",
+                "error": str(exc)[:240],
+                "current": "",
+            }
         )
-    except Exception:
-        c.library_service.scan_progress["running"] = False
         raise
     return {"started": True, "scan_progress": dict(c.library_service.scan_progress)}
 
@@ -580,6 +653,8 @@ def get_gap_report(
     only_in_rss: bool = False,
     include_ignored: bool = False,
     search: str = "",
+    limit: int = 300,
+    offset: int = 0,
 ) -> dict[str, Any]:
     c = request.app.state.container
     libs = None if library_codes is None else [x.strip() for x in library_codes.split(",") if x.strip()]
@@ -592,6 +667,8 @@ def get_gap_report(
         include_ignored=include_ignored,
         search=search,
         rss_items=rss_items,
+        limit=limit,
+        offset=offset,
     )
 
 

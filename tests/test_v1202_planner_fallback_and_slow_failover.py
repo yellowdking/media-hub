@@ -581,3 +581,134 @@ def test_slow_failover_triggers_on_trickle_progress_and_spares_bursty_healthy(tm
     assert r_fail["clients"]["qb1"]["failover"] == 1
     assert slow_hash in deleted_hashes
     assert pushed_urls == ["https://m-team.cc/dl/fast_alt.torrent"]
+
+
+
+def test_slow_failover_preserves_original_on_push_failure_or_disk_full(tmp_path: Path, monkeypatch) -> None:
+    """When replacement push fails or disk space is insufficient, keep the original torrent & files intact."""
+    _, c = _setup_env(tmp_path)
+    f_mt = c.feeds_repo.create(
+        name="mteam",
+        url="https://rss.m-team.cc/api/rss/fetch?dl=1",
+        enabled=True,
+        interval_seconds=600,
+        use_proxy=False,
+    )
+    c.catalog_repo.upsert(
+        {
+            "tmdb_id": 280099,
+            "tmdb_kind": "tv",
+            "category": "tv",
+            "title": "保留进度剧",
+            "year": 2026,
+            "number_of_seasons": 1,
+            "seasons_meta": {"counts": {"1": 12}, "last_aired": {"season": 1, "episode": 12}},
+        }
+    )
+    c.subs_repo.upsert(
+        {
+            "tmdb_id": 280099,
+            "tmdb_kind": "tv",
+            "category": "tv",
+            "title": "保留进度剧",
+            "target_spec_key": "2160p:HDR",
+            "target_resolution": "2160p",
+            "target_dr": "HDR",
+            "status": "active",
+        }
+    )
+    slow_raw = "Keep.Progress.S01E03.2026.2160p.WEB-DL.HDR-SiteA"
+    alt_raw = "Keep.Progress.S01E03.2026.2160p.WEB-DL.HDR-SiteB"
+    c.rss_items_repo.upsert_items(
+        int(f_mt["id"]),
+        "mteam",
+        [
+            {
+                "guid_key": "gk_alt_keep",
+                "raw_title": alt_raw,
+                "rss_category": "TV",
+                "pub_date": "2026-11-01 00:00:00",
+                "download_url": "https://m-team.cc/dl/alt_keep.torrent",
+                "enclosure_bytes": 4_000_000_000,
+                "seeders": 25,
+                "tmdb_id": 280099,
+                "tmdb_kind": "tv",
+            }
+        ],
+    )
+    slow_hash = "d" * 40
+    dl = c.downloads_repo.create(
+        {
+            "tmdb_id": 280099,
+            "tmdb_kind": "tv",
+            "title": "保留进度剧",
+            "season": 1,
+            "episodes": [3],
+            "spec_key": "2160p:HDR",
+            "match_level": 2,
+            "torrent_hash": slow_hash,
+            "qb_client": "qb1",
+            "category": "web",
+            "save_path": "/downloads/web",
+            "raw_title": slow_raw,
+            "site_name": "sitea",
+            "download_url": "https://sitea.example/slow.torrent",
+            "resolution": "2160p",
+            "is_hdr": True,
+            "quality_tier": 4,
+            "quality_score": 4000,
+            "status": "pushed",
+        }
+    )
+    t_obj = SimpleNamespace(
+        hash=slow_hash,
+        name=slow_raw,
+        category="web",
+        save_path="/downloads/web",
+        state="downloading",
+        progress=0.80,
+        dlspeed=0,
+        num_seeds=0,
+        added_on=1_700_000_000,
+        completion_on=0,
+        amount_left=800_000_000,
+        total_size=4_000_000_000,
+        size=4_000_000_000,
+        tags="",
+    )
+    deleted_hashes: list[str] = []
+    monkeypatch.setattr(c.qb_pool, "list_torrents", lambda cfg, **kw: [t_obj])
+    monkeypatch.setattr(c.qb_pool, "list_torrent_trackers", lambda cfg, h: [])
+    monkeypatch.setattr(c.qb_pool, "delete_torrent", lambda cfg, h, delete_files=True: deleted_hashes.append(h))
+
+    fake_clock = [3_000_000.0]
+    monkeypatch.setattr("app.services.qb_manager_service.time.time", lambda: fake_clock[0])
+
+    # Case 1: qB rejects replacement add_torrent
+    monkeypatch.setattr(c.qb_pool, "get_free_space_bytes", lambda cfg, **kw: 500 * 1024**3)
+    monkeypatch.setattr("app.services.auto_download_planner.check_disk_space_ok", lambda *a, **kw: (True, 500.0))
+    monkeypatch.setattr(
+        c.qb_pool,
+        "add_torrent",
+        lambda cfg, **kw: (_ for _ in ()).throw(RuntimeError("qBittorrent 拒绝添加")),
+    )
+
+    c.qb_manager_service.run_cycle()
+    fake_clock[0] += SLOW_FAILOVER_SECONDS + 10
+    r_rej = c.qb_manager_service.run_cycle()
+    assert r_rej["clients"]["qb1"]["failover"] == 0
+    assert r_rej["clients"]["qb1"]["failover_failed"] == 1
+    assert deleted_hashes == []
+    assert c.downloads_repo.get(int(dl["id"]))["status"] == "pushed"
+
+    # Case 2: Disk space insufficient -> also preserves original
+    c.wall_service.planner._failed_guids.clear()
+    monkeypatch.setattr(c.qb_pool, "get_free_space_bytes", lambda cfg, **kw: 1 * 1024**3)
+    monkeypatch.setattr("app.services.auto_download_planner.check_disk_space_ok", lambda *a, **kw: (False, 1.0))
+    monkeypatch.setattr(c.qb_pool, "add_torrent", lambda cfg, **kw: "e" * 40)
+    fake_clock[0] += SLOW_FAILOVER_SECONDS + 10
+    r_disk = c.qb_manager_service.run_cycle()
+    assert r_disk["clients"]["qb1"]["failover"] == 0
+    assert r_disk["clients"]["qb1"]["failover_failed"] == 1
+    assert deleted_hashes == []
+    assert c.downloads_repo.get(int(dl["id"]))["status"] == "pushed"
