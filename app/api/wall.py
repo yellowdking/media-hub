@@ -305,7 +305,7 @@ def update_chase_policy(payload: ChasePolicyReq, request: Request) -> dict[str, 
     except Exception:
         pass
     try:
-        c.wall_service.sync_auto_subscriptions()
+        c.wall_service.sync_wall_state(refresh_tmdb=False)
     except Exception:
         pass
     return {**pol, "hotlist_enabled": hotlist_enabled, "updated_subs": updated_subs}
