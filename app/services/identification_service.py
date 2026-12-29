@@ -329,6 +329,9 @@ class IdentificationService:
                 old_sub = self.subs_repo.get(int(old_tmdb_id), old_tmdb_kind)
                 if old_sub is not None:
                     if self.subs_repo.get(int(tmdb_id), tmdb_kind) is None:
+                        rebound_source = (
+                            "manual" if str(old_sub.get("source") or "") == "auto_emby" else (old_sub.get("source") or "manual")
+                        )
                         self.subs_repo.upsert(
                             {
                                 **old_sub,
@@ -337,6 +340,7 @@ class IdentificationService:
                                 "category": learned.get("category") or old_sub.get("category") or "tv",
                                 "title": learned.get("title") or old_sub.get("title") or "",
                                 "poster_path": learned.get("poster_path") or "",
+                                "source": rebound_source,
                             }
                         )
                     self.subs_repo.delete(int(old_tmdb_id), old_tmdb_kind)
