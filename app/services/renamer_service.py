@@ -1314,24 +1314,18 @@ class RenamerService:
                         if old_path != new_path and os.path.exists(new_path):
                             raise FileExistsError(f"目标路径已存在，拒绝覆盖: {os.path.basename(new_path)}")
                         os.rename(old_path, new_path)
-                        if not os.path.exists(new_path):
-                            raise RuntimeError("重命名后目标文件未出现")
                     elif os.path.exists(new_path):
-                        out[-1]["outcome"] = "already_done"
                         if rule_id is not None:
                             self.renamer_repo.mark_applied(rule_id, new_path, self._file_inode_key(new_path))
                         continue
                     else:
-                        raise FileNotFoundError(f"源文件不存在，无法重命名: {os.path.basename(old_path)}")
+                        raise FileNotFoundError(f"源文件不存在: {os.path.basename(old_path)}")
                 self.renamer_repo.add_history(rule_id, old_path, new_path, "renamed")
                 if rule_id is not None:
                     self.renamer_repo.mark_applied(rule_id, new_path, self._file_inode_key(new_path))
-                out[-1]["outcome"] = "renamed"
                 executed += 1
             except Exception as exc:
                 self.renamer_repo.add_history(rule_id, old_path, new_path, "failed", str(exc))
-                out[-1]["outcome"] = "failed"
-                out[-1]["error"] = str(exc)
                 failed += 1
         return executed, failed, out
 

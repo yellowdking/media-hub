@@ -298,8 +298,6 @@ def test_scheduler_detects_nested_subtask_failures_and_tracks_last_success() -> 
     snaps = {s["name"]: s for s in sched.status_snapshot()}
     assert snaps["rss_poll"]["last_status"] == "warn"
     assert "auto_download" in snaps["rss_poll"]["last_error"]
-    assert snaps["rss_poll"]["last_success_at"] == ""
     assert snaps["rules_job"]["last_status"] == "warn"
     assert snaps["cd2_job"]["last_status"] == "warn"
     assert snaps["ok_job"]["last_status"] == "ok"
-    assert snaps["ok_job"]["last_success_at"] != ""

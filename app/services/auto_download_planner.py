@@ -1095,7 +1095,6 @@ class AutoDownloadPlanner:
             skipped_dup = 0
             errors: list[str] = []
             expired_guids: list[str] = []
-            pushed_records: list[dict[str, Any]] = []
 
             for key, grp in grouped.items():
                 if only_tmdb is not None and key != only_tmdb:
@@ -1126,7 +1125,7 @@ class AutoDownloadPlanner:
                     nonlocal pushed, upgraded
                     gk = str(cand_row.get("guid_key") or "")
                     try:
-                        push_out = self.push_release(
+                        self.push_release(
                             row=cand_row,
                             parsed=cand_parsed,
                             spec=cand_sp,
@@ -1151,8 +1150,6 @@ class AutoDownloadPlanner:
                         )
                         if gk:
                             self._failed_guids.pop(gk, None)
-                        if isinstance(push_out, dict):
-                            pushed_records.append(push_out.get("record") if isinstance(push_out.get("record"), dict) else push_out)
                         if is_upgrade:
                             upgraded += 1
                         else:
@@ -1923,7 +1920,6 @@ class AutoDownloadPlanner:
                 "upgraded": upgraded,
                 "skipped_dup": skipped_dup,
                 "errors": errors,
-                "pushed_records": pushed_records,
             }
 
     def cleanup_superseded(self) -> dict[str, Any]:

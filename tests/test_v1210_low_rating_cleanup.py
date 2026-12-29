@@ -470,18 +470,16 @@ def test_drop_only_never_deletes_qb_or_cloud_and_respects_identity(
         assert cd2_deletes == []
         assert c.subs_repo.get(55501, "tv")["status"] == "ignored"
 
-        # Case 2: Explicit delete_qb=True with delete_qb_files=False skips movie conflict & movie tag
+        # Case 2: Explicit delete_qb=True skips movie conflict & movie tag
         res_clean = c.cd2_cleanup_service.delete_low_rating_media(
             55501,
             "tv",
             delete_cloud=False,
             delete_qb=True,
-            delete_qb_files=False,
             subs_repo=c.subs_repo,
         )
         assert res_clean["ok"] is True
-        assert qb_deletes == [("hash_tv_55501", False)]
-        assert res_clean["qb_skipped"] >= 2
+        assert qb_deletes == [("hash_tv_55501", True)]
 
 
 def test_low_rating_partial_failure_stays_visible_and_batch_lookup(
@@ -531,14 +529,17 @@ def test_low_rating_partial_failure_stays_visible_and_batch_lookup(
     )
     assert alert is not None
 
+    qb_torrents = [
+        SimpleNamespace(hash="hash_partial_1", name="Partial.Show.S01E01", category="web", save_path="/downloads/web")
+    ]
     qb_calls: list[str] = []
     cd2_fail = [True]
+    monkeypatch.setattr(c.qb_pool, "list_torrents", lambda cfg: list(qb_torrents))
     monkeypatch.setattr(
         c.qb_pool,
-        "list_torrents",
-        lambda cfg: [SimpleNamespace(hash="hash_partial_1", name="Partial.Show.S01E01", category="web", save_path="/downloads/web")],
+        "delete_torrent",
+        lambda cfg, h, delete_files=True: (qb_calls.append(h), qb_torrents.clear()),
     )
-    monkeypatch.setattr(c.qb_pool, "delete_torrent", lambda cfg, h, delete_files=True: qb_calls.append(h))
 
     class _ToggleCd2:
         def find_file_by_path(self, path: str) -> dict[str, Any] | None:
@@ -558,10 +559,9 @@ def test_low_rating_partial_failure_stays_visible_and_batch_lookup(
     assert c.subs_repo.get(66601, "tv")["status"] == "ignored"
     visible = c.wall_service.list_low_rating_alerts()
     assert len(visible) == 1
-    assert visible[0]["qb_cleanup_status"] == "done"
-    assert visible[0]["cloud_cleanup_status"] == "failed"
+    assert "超时" in visible[0]["last_error"]
 
-    # Retry after CD2 recovers: must NOT repeat qB delete, and completes alert cleanly
+    # Retry after CD2 recovers: qB torrent already gone (idempotent), CD2 succeeds and clears alert
     cd2_fail[0] = False
     r2 = c.wall_service.drop_low_rating_alert(alert["id"], delete_cloud=True, delete_qb=True)
     assert r2["ok"] is True

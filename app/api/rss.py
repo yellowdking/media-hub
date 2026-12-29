@@ -422,40 +422,10 @@ def list_rss_rule_history(
     request: Request,
     rule_id: int | None = None,
     status: str | None = None,
-    exhausted_only: bool = False,
     limit: int = 100,
-    offset: int = 0,
-    with_meta: bool = False,
-) -> Any:
-    repo = request.app.state.container.rss_rules_repo
-    eff_limit = min(max(1, limit), 500)
-    eff_offset = max(0, offset)
-    rows = repo.list_history(
+) -> list[dict[str, Any]]:
+    return request.app.state.container.rss_rules_repo.list_history(
         rule_id=rule_id,
         status=status,
-        exhausted_only=exhausted_only,
-        limit=eff_limit,
-        offset=eff_offset,
+        limit=min(max(1, limit), 500),
     )
-    if not with_meta:
-        return rows
-    total = repo.count_history(
-        rule_id=rule_id,
-        status=status,
-        exhausted_only=exhausted_only,
-    )
-    return {
-        "items": rows,
-        "total": total,
-        "limit": eff_limit,
-        "offset": eff_offset,
-        "has_more": (eff_offset + len(rows)) < total,
-    }
-
-
-@router.post("/rule-history/{history_id}/retry")
-def reset_rss_rule_history_retry(history_id: int, request: Request) -> dict[str, Any]:
-    row = request.app.state.container.rss_rules_repo.reset_failed_history(history_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="未找到可重试的失败记录")
-    return {"ok": True, "item": row}

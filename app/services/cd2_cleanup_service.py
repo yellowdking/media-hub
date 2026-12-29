@@ -831,9 +831,6 @@ class Cd2CleanupService:
         *,
         delete_cloud: bool = True,
         delete_qb: bool | None = None,
-        delete_qb_files: bool = True,
-        skip_qb: bool = False,
-        skip_cloud: bool = False,
         subs_repo: Any = None,
         pending_ident_repo: Any = None,
         catalog_repo: Any = None,
@@ -848,9 +845,6 @@ class Cd2CleanupService:
             eff_delete_qb = bool(cfg.get("low_rating_delete_qb", True)) if delete_cloud else False
         else:
             eff_delete_qb = bool(delete_qb)
-        if skip_qb:
-            eff_delete_qb = False
-        eff_delete_cloud = bool(delete_cloud) and not skip_cloud
         norm_root = normalize_media_library_dir(str(cfg.get("media_library_dir") or ""))
 
         # 1. Mark subscription ignored so hotlist/auto-sub will never re-enroll it
@@ -874,9 +868,7 @@ class Cd2CleanupService:
 
         errors: list[str] = []
         qb_deleted = 0
-        qb_skipped = 0
         qb_errors: list[str] = []
-        qb_status = "skipped"
 
         # 2. Delete active/seeding chase torrents in qBittorrent for this show
         if eff_delete_qb:
@@ -896,13 +888,11 @@ class Cd2CleanupService:
                     if not t_hash:
                         continue
                     dl_rec = self.downloads_repo.find_by_hash(t_hash)
-                    matched, reason = self._match_low_rating_torrent(t_name, dl_rec, tid, tkind)
+                    matched, _ = self._match_low_rating_torrent(t_name, dl_rec, tid, tkind)
                     if not matched:
-                        if reason in ("record_conflict", "tag_kind_uncertain"):
-                            qb_skipped += 1
                         continue
                     try:
-                        self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=bool(delete_qb_files))
+                        self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=True)
                         self.qb_repo.delete_seeding_state(f"{cname}:{t_hash}")
                         if dl_rec is not None:
                             self.downloads_repo.update(
@@ -915,13 +905,12 @@ class Cd2CleanupService:
                     except Exception as exc:
                         qb_errors.append(f"{cname}/{t_name[:40]}: {exc}")
             errors.extend(qb_errors)
-            qb_status = "failed" if qb_errors else "done"
 
         # 3. Delete cloud media directory via CloudDrive2 (recycle bin only)
         cloud_status = "skipped"
         cloud_error = ""
         final_cloud_path = ""
-        if eff_delete_cloud:
+        if delete_cloud:
             emby_sid, emby_path, resolved_cloud = self.resolve_media_cloud_path(
                 tid,
                 tmdb_kind=tkind,
@@ -990,9 +979,7 @@ class Cd2CleanupService:
             "tmdb_id": tid,
             "tmdb_kind": tkind,
             "subscription_ignored": True,
-            "qb_status": qb_status,
             "qb_deleted": qb_deleted,
-            "qb_skipped": qb_skipped,
             "qb_errors": qb_errors,
             "cloud_status": cloud_status,
             "cloud_path": final_cloud_path,

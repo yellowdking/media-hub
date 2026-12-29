@@ -247,9 +247,10 @@ async def trigger_job(job_name: str, request: Request) -> dict[str, Any]:
             return {"ok": True, "result": res}
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-    if not c.scheduler.has_job(job_name):
+    job = c.scheduler.get_job(job_name)
+    if job is None:
         raise HTTPException(status_code=404, detail="未知任务")
-    if not c.scheduler.can_trigger(job_name):
+    if not job.manual_triggerable:
         raise HTTPException(status_code=400, detail="该任务仅支持后台定时执行")
     try:
         if job_name == "hotlist_sync":
@@ -331,8 +332,6 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
     new_emby_interval_mins: int | None = None
 
     if payload.proxy is not None:
-        if not isinstance(payload.proxy, dict):
-            raise HTTPException(status_code=400, detail="proxy 配置格式无效")
         p_url = _validate_url(
             str(payload.proxy.get("url") or ""),
             allowed_schemes=("http", "https", "socks5", "socks5h"),
@@ -341,8 +340,6 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
         pending_writes["proxy"] = {"url": p_url}
 
     if payload.tmdb is not None:
-        if not isinstance(payload.tmdb, dict):
-            raise HTTPException(status_code=400, detail="tmdb 配置格式无效")
         cur = sr.get("tmdb")
         new_key = (payload.tmdb.get("api_key") or "").strip()
         if new_key and "***" not in new_key:
@@ -352,8 +349,6 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
         pending_writes["tmdb"] = cur
 
     if payload.emby is not None:
-        if not isinstance(payload.emby, dict):
-            raise HTTPException(status_code=400, detail="emby 配置格式无效")
         cur = sr.get("emby")
         new_key = (payload.emby.get("api_key") or "").strip()
         if new_key and "***" not in new_key:
@@ -366,26 +361,19 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
             )
             cur["url"] = e_url.rstrip("/")
         if "sync_interval_minutes" in payload.emby:
-            raw_int = payload.emby["sync_interval_minutes"]
-            if isinstance(raw_int, bool):
-                raise HTTPException(status_code=400, detail="sync_interval_minutes 必须为整数")
-            try:
-                mins = max(5, int(raw_int))
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail="sync_interval_minutes 格式无效") from exc
+            mins = max(5, int(payload.emby["sync_interval_minutes"]))
             cur["sync_interval_minutes"] = mins
             new_emby_interval_mins = mins
         pending_writes["emby"] = cur
 
     if payload.clouddrive2 is not None:
-        if not isinstance(payload.clouddrive2, dict):
-            raise HTTPException(status_code=400, detail="clouddrive2 配置格式无效")
         cur = sr.get("clouddrive2")
         new_tok = (payload.clouddrive2.get("api_token") or "").strip()
         if new_tok and "***" not in new_tok:
             cur["api_token"] = new_tok
-        if "enabled" in payload.clouddrive2:
-            cur["enabled"] = _require_strict_bool(payload.clouddrive2["enabled"], "clouddrive2.enabled")
+        for bk in ("enabled", "require_seeding_stopped", "delete_files", "low_rating_enabled", "low_rating_delete_qb"):
+            if bk in payload.clouddrive2:
+                cur[bk] = _require_strict_bool(payload.clouddrive2[bk], f"clouddrive2.{bk}")
         if "url" in payload.clouddrive2:
             c_url = _validate_url(
                 str(payload.clouddrive2["url"] or ""),
@@ -417,29 +405,8 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
                     seen_targets.add(key)
                     clean_targets.append({"client_name": cn, "category": cat})
             cur["cleanup_targets"] = clean_targets
-        if "require_seeding_stopped" in payload.clouddrive2:
-            cur["require_seeding_stopped"] = _require_strict_bool(
-                payload.clouddrive2["require_seeding_stopped"],
-                "clouddrive2.require_seeding_stopped",
-            )
         if "min_completed_minutes" in payload.clouddrive2:
-            raw_min = payload.clouddrive2["min_completed_minutes"]
-            if isinstance(raw_min, bool):
-                raise HTTPException(status_code=400, detail="clouddrive2.min_completed_minutes 必须为整数")
-            try:
-                cur["min_completed_minutes"] = max(0, int(raw_min))
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail="clouddrive2.min_completed_minutes 格式无效") from exc
-        if "delete_files" in payload.clouddrive2:
-            cur["delete_files"] = _require_strict_bool(
-                payload.clouddrive2["delete_files"],
-                "clouddrive2.delete_files",
-            )
-        if "low_rating_enabled" in payload.clouddrive2:
-            cur["low_rating_enabled"] = _require_strict_bool(
-                payload.clouddrive2["low_rating_enabled"],
-                "clouddrive2.low_rating_enabled",
-            )
+            cur["min_completed_minutes"] = max(0, int(payload.clouddrive2["min_completed_minutes"]))
         if "media_library_dir" in payload.clouddrive2:
             raw_dir = str(payload.clouddrive2.get("media_library_dir") or "").strip()
             if not raw_dir:
@@ -453,22 +420,16 @@ def update_settings(payload: LibrarySettingsUpdate, request: Request) -> dict[st
             raw_score = payload.clouddrive2.get("low_rating_min_score")
             if raw_score is None or str(raw_score).strip() == "":
                 cur["low_rating_min_score"] = None
-            elif isinstance(raw_score, bool):
-                raise HTTPException(status_code=400, detail="最低评分格式无效")
             else:
                 try:
                     sc = float(raw_score)
                 except (TypeError, ValueError) as exc:
                     raise HTTPException(status_code=400, detail="最低评分格式无效") from exc
                 cur["low_rating_min_score"] = None if sc <= 0 else round(max(1.0, min(9.5, sc)), 1)
-        if "low_rating_delete_qb" in payload.clouddrive2:
-            cur["low_rating_delete_qb"] = _require_strict_bool(
-                payload.clouddrive2["low_rating_delete_qb"],
-                "clouddrive2.low_rating_delete_qb",
-            )
         pending_writes["clouddrive2"] = cur
 
-    sr.set_many(pending_writes)
+    for k, v in pending_writes.items():
+        sr.set(k, v)
     if new_emby_interval_mins is not None:
         c.scheduler.set_interval("emby_sync", new_emby_interval_mins * 60)
 
@@ -653,8 +614,6 @@ def get_gap_report(
     only_in_rss: bool = False,
     include_ignored: bool = False,
     search: str = "",
-    limit: int = 300,
-    offset: int = 0,
 ) -> dict[str, Any]:
     c = request.app.state.container
     libs = None if library_codes is None else [x.strip() for x in library_codes.split(",") if x.strip()]
@@ -667,8 +626,6 @@ def get_gap_report(
         include_ignored=include_ignored,
         search=search,
         rss_items=rss_items,
-        limit=limit,
-        offset=offset,
     )
 
 

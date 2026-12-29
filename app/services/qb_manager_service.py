@@ -926,62 +926,31 @@ class QbManagerService:
 
         alt_site = str(alt.get("feed_name") or "").strip()
         if not dry_run:
-            # 1. Push and verify replacement BEFORE deleting the existing torrent/files
             self.wall_service.planner.mark_slow_candidate(raw_title=old_raw)
             dl_id = int(dl_rec["id"])
-            old_season = int(dl_rec.get("season") or 1)
-            old_eps = [int(x) for x in (dl_rec.get("episodes") or [])]
             push_res: dict[str, Any] = {}
             push_err = ""
             try:
-                try:
-                    push_res = self.wall_service.run_auto_download(
-                        only_tmdb=(tid, tkind),
-                        immediate_start=True,
-                        exclude_hashes={t_hash.lower()},
-                        exclude_download_ids={dl_id},
-                        require_disk_ok=True,
-                    )
-                except TypeError:
-                    try:
-                        push_res = self.wall_service.run_auto_download(only_tmdb=(tid, tkind), immediate_start=True)
-                    except TypeError:
-                        push_res = self.wall_service.run_auto_download(only_tmdb=(tid, tkind))
+                push_res = self.wall_service.run_auto_download(
+                    only_tmdb=(tid, tkind),
+                    immediate_start=True,
+                    exclude_hashes={t_hash.lower()},
+                    exclude_download_ids={dl_id},
+                    require_disk_ok=True,
+                )
             except Exception as exc:
                 push_err = str(exc)
                 logger.warning("慢种切站推送替代任务失败 (tmdb=%s): %s", tid, exc)
 
-            def _is_valid_replacement(res_obj: Any) -> bool:
-                if not isinstance(res_obj, dict) or res_obj.get("dry_run"):
-                    return False
-                pushed_recs = res_obj.get("pushed_records")
-                if isinstance(pushed_recs, list):
-                    for rec in pushed_recs:
-                        if not isinstance(rec, dict):
-                            continue
-                        new_hash = str(rec.get("torrent_hash") or "").strip().lower()
-                        new_client = str(rec.get("qb_client") or "").strip()
-                        if not new_hash or new_hash == t_hash.lower() or not new_client:
-                            continue
-                        if str(rec.get("status") or "") == "dry_run":
-                            continue
-                        if tkind == "movie":
-                            if str(rec.get("tmdb_kind") or "tv") == "movie":
-                                return True
-                            continue
-                        rec_season = int(rec.get("season") or 1)
-                        rec_eps = [int(x) for x in (rec.get("episodes") or [])]
-                        if rec_season != old_season:
-                            continue
-                        if not old_eps or -1 in old_eps or -1 in rec_eps or set(old_eps).issubset(set(rec_eps)):
-                            return True
-                    return False
-                return (int(res_obj.get("pushed") or 0) + int(res_obj.get("upgraded") or 0)) > 0
-
-            if push_err or not _is_valid_replacement(push_res):
+            pushed_ok = (
+                not push_err
+                and isinstance(push_res, dict)
+                and not push_res.get("dry_run")
+                and (int(push_res.get("pushed") or 0) + int(push_res.get("upgraded") or 0)) > 0
+            )
+            if not pushed_ok:
                 err_detail = push_err or "; ".join(str(e) for e in (push_res.get("errors") or []) if e) or "替代任务未推送成功"
                 logger.warning("慢种切站未完成，保留原任务 (%s): %s", str(getattr(torrent, "name", "") or "")[:60], err_detail)
-                # Reset slow timer so we wait another interval before retrying instead of thrashing
                 self._slow_dl_since[slow_key] = (now_ts, prog)
                 c_stats["failover_failed"] = int(c_stats.get("failover_failed", 0)) + 1
                 actions.append(
@@ -998,7 +967,6 @@ class QbManagerService:
                 )
                 return False
 
-            # 2. Replacement verified: now safely remove the stalled torrent & update old record
             self.qb_pool.delete_torrent(client_cfg, t_hash, delete_files=True)
             self.downloads_repo.update(dl_id, {"status": "failed", "cleanup_status": "cleaned"})
             self.qb_repo.delete_seeding_state(f"{client_name}:{t_hash}")

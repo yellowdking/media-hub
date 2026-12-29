@@ -194,24 +194,15 @@ def build_container(db: Database, *, data_dir: Path | None = None) -> ServiceCon
         cd2_cleanup_service=cd2_cleanup_service,
     )
 
-    def _emby_sync_interval() -> int:
-        emby_cfg = settings_repo.get("emby") or {}
-        mins = max(5, int(emby_cfg.get("sync_interval_minutes", 15) or 15))
-        return mins * 60
-
     def _run_emby_sync_and_reconcile() -> dict[str, Any]:
         res = library_service.sync_emby_library()
         if isinstance(res, dict) and res.get("status") == "ok":
             wall_service.sync_wall_state(refresh_tmdb=False)
         return res
 
+    emby_sync_sec = max(5, int((settings_repo.get("emby") or {}).get("sync_interval_minutes", 15) or 15)) * 60
     scheduler = BackgroundScheduler()
-    scheduler.register(
-        "emby_sync",
-        _emby_sync_interval(),
-        _run_emby_sync_and_reconcile,
-        interval_fn=_emby_sync_interval,
-    )
+    scheduler.register("emby_sync", emby_sync_sec, _run_emby_sync_and_reconcile)
     scheduler.register("rss_poll", 60, wall_service.poll_all_feeds)
     scheduler.register("qb_watch", 3, renamer_service.watch_new_torrents, manual_triggerable=False)
     scheduler.register("qb_manager", 300, qb_manager_service.run_cycle)

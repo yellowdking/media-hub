@@ -19,9 +19,7 @@ class ScheduledJob:
     interval_seconds: int
     fn: Callable[[], Any]
     manual_triggerable: bool = True
-    interval_fn: Callable[[], int] | None = None
     last_run_at: str = ""
-    last_success_at: str = ""
     last_status: str = "idle"
     last_error: str = ""
     last_result: Any = None
@@ -71,34 +69,17 @@ class BackgroundScheduler:
         fn: Callable[[], Any],
         *,
         manual_triggerable: bool = True,
-        interval_fn: Callable[[], int] | None = None,
     ) -> None:
         self._jobs[name] = ScheduledJob(
             name=name,
             interval_seconds=max(1, int(interval_seconds)),
             fn=fn,
             manual_triggerable=bool(manual_triggerable),
-            interval_fn=interval_fn,
         )
         self._locks[name] = asyncio.Lock()
 
-    def has_job(self, name: str) -> bool:
-        return name in self._jobs
-
-    def can_trigger(self, name: str) -> bool:
-        job = self._jobs.get(name)
-        return bool(job and job.manual_triggerable)
-
-    def get_interval(self, name: str) -> int:
-        job = self._jobs[name]
-        if job.interval_fn is not None:
-            try:
-                val = int(job.interval_fn())
-                if val > 0:
-                    job.interval_seconds = val
-            except Exception:
-                pass
-        return max(1, int(job.interval_seconds))
+    def get_job(self, name: str) -> ScheduledJob | None:
+        return self._jobs.get(name)
 
     def set_interval(self, name: str, interval_seconds: int) -> None:
         job = self._jobs.get(name)
@@ -114,8 +95,7 @@ class BackgroundScheduler:
             job.running = True
             try:
                 res = await asyncio.to_thread(job.fn)
-                now_iso = utc_now_iso()
-                job.last_run_at = now_iso
+                job.last_run_at = utc_now_iso()
                 errs = _collect_result_errors(res)
                 if errs:
                     job.last_status = "warn"
@@ -126,7 +106,6 @@ class BackgroundScheduler:
                 else:
                     job.last_status = "ok"
                     job.last_error = ""
-                    job.last_success_at = now_iso
                 job.last_result = res
                 return res
             except Exception as exc:
@@ -150,7 +129,7 @@ class BackgroundScheduler:
                 await self.run_now(name)
             except Exception:
                 pass
-            interval = self.get_interval(name)
+            interval = self._jobs[name].interval_seconds
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
                 return
@@ -185,11 +164,10 @@ class BackgroundScheduler:
         return [
             {
                 "name": j.name,
-                "interval_seconds": self.get_interval(j.name),
+                "interval_seconds": j.interval_seconds,
                 "manual_triggerable": j.manual_triggerable,
                 "running": j.running,
                 "last_run_at": j.last_run_at,
-                "last_success_at": j.last_success_at,
                 "last_status": j.last_status,
                 "last_error": j.last_error,
             }

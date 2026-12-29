@@ -7,13 +7,9 @@ let followCat = "all";
 let followSearch = "";
 
 let rssSubTab = "feeds"; // feeds | rules | history
-let rssHistFilter = "all"; // all | pushed | failed | exhausted | skipped_dup
-let rssHistOffset = 0;
-const RSS_HIST_PAGE_SIZE = 50;
+let rssHistFilter = "all"; // all | failed
 let dlSubTab = "rules"; // rules | torrents | renamer | cd2
 let libSubTab = "gaps"; // gaps | conn
-let gapOffset = 0;
-const GAP_PAGE_SIZE = 100;
 
 let _cachedFeeds = [];
 let _cachedRssRules = [];
@@ -1414,7 +1410,7 @@ async function openLowRatingDrawer() {
       ? `<div class="mono muted" style="font-size:11px;margin:4px 0 8px;word-break:break-all">${esc(it.cloud_path)}</div>`
       : (!it.media_library_dir ? `<div class="muted" style="font-size:11px;margin:4px 0 8px">未配置媒体库目录</div>` : "");
     const errHtml = it.last_error ? `<div class="tag tag-err" style="margin-bottom:8px">${esc(it.last_error)}</div>` : "";
-    const primaryLabel = it.drop_requested ? "重试清理" : "弃剧并删盘";
+    const primaryLabel = it.last_error ? "重试清理" : "弃剧并删盘";
     return `
       <div class="cand-card">
         <div class="row" style="align-items:flex-start;gap:10px;flex-wrap:nowrap">
@@ -1453,10 +1449,10 @@ async function dropLowRatingItem(alertId, deleteCloud) {
     if (it?.cloud_path) parts.push(`删除网盘目录：${it.cloud_path}`);
     if (deleteQb) parts.push("同时删除 qB 追更任务与文件");
     if (!confirm(parts.join("\n"))) return;
-    payload = { delete_cloud: true, delete_qb: deleteQb, delete_qb_files: deleteQb };
+    payload = { delete_cloud: true, delete_qb: deleteQb };
   } else {
     if (!confirm(`确认取消《${title}》追更？`)) return;
-    payload = { delete_cloud: false, delete_qb: false, delete_qb_files: false };
+    payload = { delete_cloud: false, delete_qb: false };
   }
   const r = await api(`/api/wall/low-rating/${alertId}/drop`, {
     method: "POST",
@@ -1822,15 +1818,9 @@ async function renderRssView() {
   }
 
   document.getElementById("topbarActions").innerHTML = `<button class="btn" onclick="renderRssView()">刷新</button>`;
-  const hq = new URLSearchParams({
-    limit: String(RSS_HIST_PAGE_SIZE),
-    offset: String(rssHistOffset),
-    with_meta: "true",
-  });
+  const hq = new URLSearchParams({ limit: "200" });
   if (rssHistFilter !== "all") hq.set("status", rssHistFilter);
-  const histRes = await api(`/api/rss/rule-history?${hq.toString()}`);
-  const hist = histRes.items || [];
-  const histTotal = Number(histRes.total || hist.length);
+  const hist = await api(`/api/rss/rule-history?${hq.toString()}`);
   const stMap = { pushed: ["已推送", "tag-ok"], dry_run: ["观察命中", "tag-warn"], skipped_dup: ["重复跳过", ""], failed: ["失败", "tag-err"] };
   const filterTabs = [
     ["all", "全部"],
@@ -1852,16 +1842,6 @@ async function renderRssView() {
     </tr>`;
   }).join("") || `<tr><td colspan="5" class="empty">暂无推送记录</td></tr>`;
 
-  const pagerHtml = histTotal > RSS_HIST_PAGE_SIZE ? `
-    <div class="row" style="justify-content:space-between;padding:10px 14px;border-top:1px solid var(--border)">
-      <span class="muted" style="font-size:12px">${rssHistOffset + 1}-${rssHistOffset + hist.length} / ${histTotal}</span>
-      <div class="row" style="gap:6px">
-        <button class="btn btn-xs" ${rssHistOffset <= 0 ? "disabled" : ""} onclick="pageRssHist(-1)">上一页</button>
-        <button class="btn btn-xs" ${!histRes.has_more ? "disabled" : ""} onclick="pageRssHist(1)">下一页</button>
-      </div>
-    </div>
-  ` : "";
-
   document.getElementById("viewContent").innerHTML = `
     ${subSeg}
     <div class="panel">
@@ -1872,13 +1852,11 @@ async function renderRssView() {
           <tbody>${histRows}</tbody>
         </table>
       </div>
-      ${pagerHtml}
     </div>
   `;
 }
 
-function setRssHistFilter(f) { rssHistFilter = f; rssHistOffset = 0; renderRssView(); }
-function pageRssHist(dir) { rssHistOffset = Math.max(0, rssHistOffset + dir * RSS_HIST_PAGE_SIZE); renderRssView(); }
+function setRssHistFilter(f) { rssHistFilter = f; renderRssView(); }
 
 function openFeedDrawer(feedId) {
   const f = feedId ? _cachedFeeds.find((x) => x.id === feedId) : null;
@@ -3364,15 +3342,7 @@ async function refreshGapsTable() {
   const onlyRss = document.getElementById("gapOnlyRssPill")?.classList.contains("active") ?? false;
   const includeIgnored = document.getElementById("gapShowIgnoredPill")?.classList.contains("active") ?? false;
   const search = document.getElementById("gapSearchInput")?.value || "";
-  const q = new URLSearchParams({
-    library_codes: libs,
-    only_missing: String(onlyMissing),
-    only_in_rss: String(onlyRss),
-    include_ignored: String(includeIgnored),
-    search,
-    limit: String(GAP_PAGE_SIZE),
-    offset: String(gapOffset),
-  });
+  const q = new URLSearchParams({ library_codes: libs, only_missing: String(onlyMissing), only_in_rss: String(onlyRss), include_ignored: String(includeIgnored), search });
   const data = await api(`/api/library/gaps/report?${q.toString()}`);
 
   document.getElementById("gapLibPills").innerHTML = (data.libraries || []).map((l) =>
@@ -3412,23 +3382,11 @@ async function refreshGapsTable() {
       <td class="nowrap">${opBtn}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="6" class="empty">暂无缺集记录</td></tr>`;
-  const totalItems = Number(data.total_items ?? (data.items || []).length);
-  const gapPager = totalItems > GAP_PAGE_SIZE ? `
-    <div class="row" style="justify-content:space-between;padding:10px 14px;border-top:1px solid var(--border)">
-      <span class="muted" style="font-size:12px">显示 ${gapOffset + 1}-${gapOffset + (data.items || []).length} / 共 ${totalItems} 部</span>
-      <div class="row" style="gap:6px">
-        <button class="btn btn-xs" ${gapOffset <= 0 ? "disabled" : ""} onclick="pageGaps(-1)">上一页</button>
-        <button class="btn btn-xs" ${!data.has_more ? "disabled" : ""} onclick="pageGaps(1)">下一页</button>
-      </div>
-    </div>
-  ` : "";
-  document.getElementById("gapTableWrap").innerHTML = `<table><thead><tr><th>剧名</th><th>媒体库</th><th>入库进度</th><th>缺失集数</th><th>RSS 补全</th><th class="nowrap">操作</th></tr></thead><tbody>${rows}</tbody></table>${gapPager}`;
+  document.getElementById("gapTableWrap").innerHTML = `<table><thead><tr><th>剧名</th><th>媒体库</th><th>入库进度</th><th>缺失集数</th><th>RSS 补全</th><th class="nowrap">操作</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-function pageGaps(dir) { gapOffset = Math.max(0, gapOffset + dir * GAP_PAGE_SIZE); refreshGapsTable(); }
-function toggleGapFlag(id) { document.getElementById(id).classList.toggle("active"); gapOffset = 0; refreshGapsTable(); }
+function toggleGapFlag(id) { document.getElementById(id).classList.toggle("active"); refreshGapsTable(); }
 async function toggleGapLib(code) {
-  gapOffset = 0;
   if (_gapLibs.has(code)) _gapLibs.delete(code);
   else _gapLibs.add(code);
   try {

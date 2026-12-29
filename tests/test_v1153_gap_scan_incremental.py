@@ -405,8 +405,8 @@ def test_movie_completion_ignores_dry_run_and_same_id_tv_series(tmp_path: Path) 
     assert c.subs_repo.get(904, "movie")["status"] == "completed"
 
 
-def test_readonly_get_endpoints_and_scan_terminal_states_and_pagination(tmp_path: Path) -> None:
-    app = create_app(db_path=tmp_path / "ro_pag.db", start_scheduler=False)
+def test_readonly_get_endpoints_and_scan_terminal_states(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "ro_scan.db", start_scheduler=False)
     c = app.state.container
 
     # Scan without TMDB key records explicit error terminal state
@@ -415,35 +415,26 @@ def test_readonly_get_endpoints_and_scan_terminal_states_and_pagination(tmp_path
     assert c.library_service.scan_progress["status"] == "error"
     assert "TMDB" in c.library_service.scan_progress["error"]
 
-    # Pagination reaches every item without drop or overlap
-    series = []
-    eps = []
-    for i in range(1, 8):
-        tid = 9500 + i
-        c.catalog_repo.upsert(
-            {
-                "tmdb_id": tid,
-                "tmdb_kind": "tv",
-                "title": f"分页剧{i}",
-                "status": "Returning Series",
-                "aired_episodes": [
-                    {"season": 1, "episode": 1, "air_date": "2025-01-01"},
-                    {"season": 1, "episode": 2, "air_date": "2025-01-08"},
-                ],
-            }
-        )
-        series.append(_emby_show(f"sp{i}", tid, f"分页剧{i}", status="Continuing", ep_count=1))
-        eps.extend(_emby_eps(f"sp{i}", [(1, 1)]))
-    c.emby_repo.replace_snapshot(series, eps)
+    c.catalog_repo.upsert(
+        {
+            "tmdb_id": 9501,
+            "tmdb_kind": "tv",
+            "title": "只读验证剧",
+            "status": "Returning Series",
+            "aired_episodes": [
+                {"season": 1, "episode": 1, "air_date": "2025-01-01"},
+                {"season": 1, "episode": 2, "air_date": "2025-01-08"},
+            ],
+        }
+    )
+    c.emby_repo.replace_snapshot(
+        [_emby_show("sp1", 9501, "只读验证剧", status="Continuing", ep_count=1)],
+        _emby_eps("sp1", [(1, 1)]),
+    )
 
     with TestClient(app) as client:
-        p1 = client.get("/api/library/gaps/report?library_codes=cnshow&limit=3&offset=0").json()
-        p2 = client.get("/api/library/gaps/report?library_codes=cnshow&limit=3&offset=3").json()
-        p3 = client.get("/api/library/gaps/report?library_codes=cnshow&limit=3&offset=6").json()
-        assert p1["total_items"] == 7 and p1["has_more"] is True
-        assert p3["has_more"] is False
-        seen = [x["tmdb_id"] for x in (*p1["items"], *p2["items"], *p3["items"])]
-        assert len(seen) == 7 and len(set(seen)) == 7
+        rep = client.get("/api/library/gaps/report?library_codes=cnshow").json()
+        assert len(rep["items"]) == 1
         # GET endpoints must not create gap_scan_records or subscriptions
         assert c.gap_records_repo.get_all_map() == {}
         assert client.get("/api/wall").status_code == 200

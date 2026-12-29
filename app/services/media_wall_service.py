@@ -668,10 +668,6 @@ class MediaWallService:
         filter_mode: str = "all",
         search: str = "",
         refresh_qb: bool = False,
-        limit: int = 240,
-        offset: int = 0,
-        pending_rss_limit: int = 50,
-        pending_rss_offset: int = 0,
     ) -> dict[str, Any]:
         """Home poster wall: strictly read-only view of unsubscribed, non-Emby candidates."""
         self.get_qb_inventory(force_refresh=refresh_qb)
@@ -779,27 +775,16 @@ class MediaWallService:
             cat_map=cat_map,
             subs_by_key=subs,
         )
-        eff_limit = max(1, min(int(limit), 500))
-        eff_offset = max(0, int(offset))
-        eff_pr_limit = max(1, min(int(pending_rss_limit), 200))
-        eff_pr_offset = max(0, int(pending_rss_offset))
-        paged_cards = cards[eff_offset : eff_offset + eff_limit]
-        paged_pr = filtered_rss[eff_pr_offset : eff_pr_offset + eff_pr_limit]
         return {
             "mode": mode_cfg,
             "has_tmdb_key": self.tmdb_resolver.get_tmdb_client() is not None,
             "counts": cat_counts,
-            "total_cards": len(cards),
-            "limit": eff_limit,
-            "offset": eff_offset,
-            "has_more": (eff_offset + len(paged_cards)) < len(cards),
             "pending_ident_count": len(filtered_qb) + len(filtered_rss),
             "pending_qb": filtered_qb,
-            "pending_rss_total": len(filtered_rss),
-            "pending_rss": paged_pr,
+            "pending_rss": filtered_rss[:50],
             "low_rating_count": len(low_rating_alerts),
             "low_rating_alerts": low_rating_alerts,
-            "cards": paged_cards,
+            "cards": cards[:240],
         }
 
     def list_low_rating_alerts(
@@ -832,9 +817,8 @@ class MediaWallService:
             tid = int(row["tmdb_id"])
             tkind = str(row.get("tmdb_kind") or "tv")
             sub = subs_by_key.get((tid, tkind))
-            drop_requested = bool(row.get("drop_requested"))
             last_error = str(row.get("last_error") or "")
-            if sub is not None and sub.get("status") == "ignored" and not drop_requested and not last_error:
+            if sub is not None and sub.get("status") == "ignored" and not last_error:
                 continue
             emby_row = emby_by_tmdb.get(tid)
             cat_row = cat_map.get((tid, tkind))
@@ -873,9 +857,6 @@ class MediaWallService:
                     "delete_qb_default": delete_qb_default,
                     "poster_url": self._poster_url(poster_path=poster_path, emby_series_id=emby_sid),
                     "last_error": last_error,
-                    "qb_cleanup_status": str(row.get("qb_cleanup_status") or "pending"),
-                    "cloud_cleanup_status": str(row.get("cloud_cleanup_status") or "pending"),
-                    "drop_requested": drop_requested,
                     "updated_at": str(row.get("updated_at") or ""),
                 }
             )
@@ -887,7 +868,6 @@ class MediaWallService:
         *,
         delete_cloud: bool = True,
         delete_qb: bool | None = None,
-        delete_qb_files: bool = True,
     ) -> dict[str, Any]:
         """Confirm dropping a low-rating show: cancel chase, optionally delete qB tasks and CD2 dir."""
         alert = self.low_rating_alerts_repo.get(alert_id)
@@ -895,10 +875,6 @@ class MediaWallService:
             raise ValueError("低分预警记录不存在")
         tid = int(alert["tmdb_id"])
         tkind = str(alert.get("tmdb_kind") or "tv")
-        prev_qb_status = str(alert.get("qb_cleanup_status") or "pending")
-        prev_cloud_status = str(alert.get("cloud_cleanup_status") or "pending")
-        skip_qb = bool(alert.get("drop_requested")) and prev_qb_status == "done"
-        skip_cloud = bool(alert.get("drop_requested")) and prev_cloud_status == "done"
 
         if self.cd2_cleanup_service is not None:
             res = self.cd2_cleanup_service.delete_low_rating_media(
@@ -906,9 +882,6 @@ class MediaWallService:
                 tkind,
                 delete_cloud=delete_cloud,
                 delete_qb=delete_qb,
-                delete_qb_files=delete_qb_files,
-                skip_qb=skip_qb,
-                skip_cloud=skip_cloud,
                 subs_repo=self.subs_repo,
                 pending_ident_repo=self.pending_ident_repo,
                 catalog_repo=self.catalog_repo,
@@ -922,26 +895,13 @@ class MediaWallService:
                 "tmdb_id": tid,
                 "tmdb_kind": tkind,
                 "subscription_ignored": True,
-                "qb_status": "skipped",
                 "qb_deleted": 0,
-                "qb_skipped": 0,
                 "qb_errors": [],
                 "cloud_status": "skipped",
                 "cloud_path": str(alert.get("cloud_path") or ""),
                 "cloud_error": "",
                 "errors": [],
             }
-
-        qb_step = "done" if skip_qb else str(res.get("qb_status") or "skipped")
-        raw_cloud_st = str(res.get("cloud_status") or "skipped")
-        if skip_cloud:
-            cloud_step = "done"
-        elif raw_cloud_st in ("deleted", "already_absent", "skipped_not_found"):
-            cloud_step = "done"
-        elif raw_cloud_st == "skipped":
-            cloud_step = "skipped"
-        else:
-            cloud_step = "failed"
 
         final_cloud = str(res.get("cloud_path") or alert.get("cloud_path") or "")
         if res.get("ok"):
@@ -950,9 +910,6 @@ class MediaWallService:
                 "dropped",
                 cloud_path=final_cloud,
                 last_error="",
-                qb_cleanup_status=qb_step,
-                cloud_cleanup_status=cloud_step,
-                drop_requested=True,
             )
         else:
             updated = self.low_rating_alerts_repo.mark_status(
@@ -960,9 +917,6 @@ class MediaWallService:
                 "pending",
                 cloud_path=final_cloud,
                 last_error="; ".join(res.get("errors") or []),
-                qb_cleanup_status=qb_step,
-                cloud_cleanup_status=cloud_step,
-                drop_requested=True,
             )
         return {"alert": updated, **res}
 
@@ -981,8 +935,6 @@ class MediaWallService:
         category: str = "all",
         search: str = "",
         refresh_qb: bool = False,
-        limit: int = 240,
-        offset: int = 0,
     ) -> dict[str, Any]:
         """Dedicated following wall (strictly read-only), separated by active vs completed."""
         self.get_qb_inventory(force_refresh=refresh_qb)
@@ -1117,19 +1069,12 @@ class MediaWallService:
             key=lambda c: (bool(c["qb_status"]), c["rss_item_count"], c["emby_ep_count"], c["year"] or 0, int(c["tmdb_id"])),
             reverse=True,
         )
-        eff_limit = max(1, min(int(limit), 500))
-        eff_offset = max(0, int(offset))
-        paged_cards = cards[eff_offset : eff_offset + eff_limit]
         return {
             "mode": self.settings_repo.get("mode"),
             "state": state,
             "state_counts": state_counts,
             "counts": cat_counts,
-            "total_cards": len(cards),
-            "limit": eff_limit,
-            "offset": eff_offset,
-            "has_more": (eff_offset + len(paged_cards)) < len(cards),
-            "cards": paged_cards,
+            "cards": cards[:240],
         }
 
     def _collect_single_media_group(

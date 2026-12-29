@@ -634,8 +634,6 @@ class LibraryService:
         include_ignored: bool = False,
         search: str = "",
         rss_items: list[dict[str, Any]] | None = None,
-        limit: int = 300,
-        offset: int = 0,
     ) -> dict[str, Any]:
         gap_cfg = self.settings_repo.get("gap_check")
         if library_codes is not None and len(library_codes) == 0:
@@ -931,9 +929,6 @@ class LibraryService:
                             )
                 except Exception as exc:
                     logger.debug("读取 Emby 媒体库列表失败: %s", exc)
-        eff_limit = max(1, min(int(limit), 500))
-        eff_offset = max(0, int(offset))
-        paged_items = items[eff_offset : eff_offset + eff_limit]
         return {
             "summary": {
                 "total_shows": len(grouped_shows),
@@ -946,9 +941,5 @@ class LibraryService:
             },
             "libraries": libs,
             "scan_progress": dict(self.scan_progress),
-            "total_items": len(items),
-            "limit": eff_limit,
-            "offset": eff_offset,
-            "has_more": (eff_offset + len(paged_items)) < len(items),
-            "items": paged_items,
+            "items": items[:300],
         }

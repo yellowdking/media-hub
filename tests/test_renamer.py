@@ -158,33 +158,33 @@ def test_execute_ops_missing_source_and_target_conflict(tmp_path: Path) -> None:
     # 1. Source missing and target absent -> failed=1, executed=0
     src_miss = tmp_path / "missing.mkv"
     dst_miss = tmp_path / "missing-[tmdb=1].mkv"
-    ex1, fl1, ops1 = svc._execute_ops(
+    ex1, fl1, _ = svc._execute_ops(
         [{"old_path": str(src_miss), "new_path": str(dst_miss), "is_dir": False}],
         rule_id=None,
         rule_name="test",
         use_qb_api_first=False,
         dry_run=False,
     )
-    assert ex1 == 0 and fl1 == 1 and ops1[0]["outcome"] == "failed"
+    assert ex1 == 0 and fl1 == 1
 
-    # 2. Source missing but target already exists -> already_done, executed=0, failed=0
+    # 2. Source missing but target already exists -> skipped, executed=0, failed=0
     dst_done = tmp_path / "already-[tmdb=2].mkv"
     dst_done.write_bytes(b"ok")
-    ex2, fl2, ops2 = svc._execute_ops(
+    ex2, fl2, _ = svc._execute_ops(
         [{"old_path": str(tmp_path / "already.mkv"), "new_path": str(dst_done), "is_dir": False}],
         rule_id=None,
         rule_name="test",
         use_qb_api_first=False,
         dry_run=False,
     )
-    assert ex2 == 0 and fl2 == 0 and ops2[0]["outcome"] == "already_done"
+    assert ex2 == 0 and fl2 == 0
 
     # 3. Source and target both exist -> target conflict failed=1 without overwriting target
     src_cf = tmp_path / "cf.mkv"
     dst_cf = tmp_path / "cf-[tmdb=3].mkv"
     src_cf.write_bytes(b"src")
     dst_cf.write_bytes(b"dst")
-    ex3, fl3, ops3 = svc._execute_ops(
+    ex3, fl3, _ = svc._execute_ops(
         [{"old_path": str(src_cf), "new_path": str(dst_cf), "is_dir": False}],
         rule_id=None,
         rule_name="test",
