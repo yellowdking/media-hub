@@ -7,7 +7,7 @@ from typing import Any
 
 from app.clients.douban import parse_douban_collection_item
 from app.main import create_app
-from app.services.hotlist_service import _extract_colon_prefix
+from app.services.hotlist_rules import extract_colon_prefix
 
 
 class _FakeDouban:
@@ -46,12 +46,12 @@ class _FakeTmdb:
         return self._details_db[tmdb_id]
 
 
-def test_extract_colon_prefix_specificity_guards() -> None:
-    assert _extract_colon_prefix("Strike: The Running Grave") == "Strike"
-    assert _extract_colon_prefix("斯特莱克探案集：奔跑的坟墓") == "斯特莱克探案集"
+def testextract_colon_prefix_specificity_guards() -> None:
+    assert extract_colon_prefix("Strike: The Running Grave") == "Strike"
+    assert extract_colon_prefix("斯特莱克探案集：奔跑的坟墓") == "斯特莱克探案集"
     # Too short ASCII prefix like "Re:" must not be extracted
-    assert _extract_colon_prefix("Re:从零开始的异世界生活") == ""
-    assert _extract_colon_prefix("没有冒号的标题") == ""
+    assert extract_colon_prefix("Re:从零开始的异世界生活") == ""
+    assert extract_colon_prefix("没有冒号的标题") == ""
 
 
 def test_hotlist_sequel_tiebreaker_beats_duplicate_stub_entry(tmp_path: Path) -> None:

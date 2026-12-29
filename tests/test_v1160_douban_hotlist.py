@@ -15,7 +15,7 @@ from app.clients.douban import (
 from app.domain.parser import parse_torrent_title
 from app.domain.spec import build_spec_profile, check_auto_subscribe_eligibility
 from app.main import create_app
-from app.services.hotlist_service import (
+from app.services.hotlist_rules import (
     DEFAULT_HOTLIST_CONFIG,
     evaluate_hotlist_item,
     normalize_hotlist_config,

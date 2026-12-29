@@ -18,7 +18,7 @@ from app.clients.cn_platforms import (
 )
 from app.clients.douban import parse_douban_collection_item, split_season_from_title
 from app.main import create_app
-from app.services.hotlist_service import (
+from app.services.hotlist_rules import (
     DEFAULT_HOTLIST_CONFIG,
     check_post_tmdb_gates,
     evaluate_fused_candidate,

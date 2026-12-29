@@ -8,7 +8,7 @@ from typing import Any
 
 from app.clients.douban import parse_douban_collection_item
 from app.main import create_app
-from app.services.hotlist_service import (
+from app.services.hotlist_rules import (
     find_same_title_emby_duplicate,
     is_long_running_catalog_show,
     latest_aired_anchor,

@@ -8,7 +8,7 @@ from typing import Any
 from app.clients.cn_platforms import should_drop_platform_item
 from app.clients.douban import parse_douban_collection_item
 from app.main import create_app
-from app.services.hotlist_service import (
+from app.services.hotlist_rules import (
     DEFAULT_HOTLIST_CONFIG,
     evaluate_fused_candidate,
     evaluate_hotlist_item,
