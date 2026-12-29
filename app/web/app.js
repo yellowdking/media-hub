@@ -3248,7 +3248,6 @@ async function runAllRenamers() {
   const r = await api("/api/downloader/rename-run", { method: "POST" });
   toast(`${r.dry_run ? "观察模式" : "已重命名"}：匹配 ${r.matched}，执行 ${r.executed}`);
 }
-async function delTmdbMapping(id) { await api(`/api/downloader/tmdb-mappings/${id}`, { method: "DELETE" }); renderDownloaderView(); }
 
 /* ==================== 4. 媒体库管理 ==================== */
 async function renderLibraryView() {

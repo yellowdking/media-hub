@@ -390,26 +390,6 @@ class MediaWallService:
 
         return grouped, list(unrecognized.values())
 
-    def purge_short_drama_cache(self) -> dict[str, int]:
-        """Remove legacy short-drama entries from rss_items and pending_identifications."""
-        gks: list[str] = []
-        for row in self.rss_items_repo.list(limit=5000):
-            p = parse_torrent_title(
-                row["raw_title"],
-                site_name=row.get("feed_name", ""),
-                rss_category=row.get("rss_category", ""),
-            )
-            if p.media_type == "short_drama":
-                gks.append(row["guid_key"])
-        deleted_rss = self.rss_items_repo.delete_by_guid_keys(gks)
-        dismissed_pending = self.pending_ident_repo.dismiss_by_category("short_drama")
-        for pend in self.pending_ident_repo.list(status="pending"):
-            p = parse_torrent_title(pend.get("raw_title") or "")
-            if p.media_type == "short_drama":
-                self.pending_ident_repo.dismiss(int(pend["id"]))
-                dismissed_pending += 1
-        return {"deleted_rss": deleted_rss, "dismissed_pending": dismissed_pending}
-
     def _has_unseen_new_season_or_ep(
         self,
         tid: int,
