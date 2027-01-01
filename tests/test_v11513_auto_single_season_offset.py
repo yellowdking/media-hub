@@ -79,12 +79,13 @@ def test_infer_single_season_offset_real_world_shapes() -> None:
     assert [s["offset"] for s in segs] == [0, 24, 37, 50]
 
     # 东京复仇者: S03E12 -> S01E62 (+50, pad 2) even though there are 4 broadcast cours
+    tr_pub_iso = f"{(date.today() - timedelta(days=1)).isoformat()}T12:00:00+00:00"
     res_tr = infer_single_season_offset(
         raw_season=3,
         raw_episodes=[12],
         seasons_meta=tr_meta,
         s1_episodes=tr_eps,
-        pub_date="2026-12-18T12:00:00+00:00",
+        pub_date=tr_pub_iso,
         source_year=2026,
         show_year=2021,
     )
@@ -246,7 +247,7 @@ def test_auto_offset_respects_disabled_rule(tmp_path: Path, monkeypatch: pytest.
             tmdb_kind="tv",
             raw_season=3,
             raw_episodes=[12],
-            pub_date="2026-12-18T12:00:00+00:00",
+            pub_date=f"{(date.today() - timedelta(days=1)).isoformat()}T12:00:00+00:00",
             source_year=2026,
             persist=True,
         )
@@ -363,7 +364,7 @@ def test_auto_download_planner_creates_offset_rule_bypasses_season_guard_and_pre
                     "raw_title": "Tokyo.Revengers.S03E12.2026.1080p.DSNP.WEB-DL.H.264.AAC-ADWeb 东京复仇者 第3季 第12集",
                     "download_url": "https://pt.example.test/dl/tr12",
                     "enclosure_bytes": 1_200_000_000,
-                    "pub_date": format_datetime(datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)),
+                    "pub_date": format_datetime(datetime.now(timezone.utc) - timedelta(days=1)),
                     "tmdb_id": 105009,
                     "tmdb_kind": "tv",
                 }
@@ -500,7 +501,7 @@ def test_identification_service_auto_creates_offset_for_rss_pending_and_rebind(
                     "raw_title": "Tokyo.Revengers.S03E12.2026.1080p.DSNP.WEB-DL.H.264.AAC-ADWeb",
                     "download_url": "https://pt.example.test/dl/1",
                     "enclosure_bytes": 1_000_000_000,
-                    "pub_date": "2026-12-18T12:00:00+00:00",
+                    "pub_date": f"{(date.today() - timedelta(days=1)).isoformat()}T12:00:00+00:00",
                 }
             ],
         )

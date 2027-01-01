@@ -8,7 +8,6 @@ from typing import Any
 
 from app.domain.episode_mapping import map_and_normalize_episode
 from app.domain.models import ParsedTorrent
-from app.domain.parser import parse_torrent_title
 from app.domain.spec import SpecProfile
 from app.domain.upgrade_policy import evaluate_episode_action
 from app.services import release_pusher
@@ -161,7 +160,7 @@ def _evaluate_pack_episodes(
         if ctx.only_new_anchor and (ms, ep) <= ctx.only_new_anchor:
             continue
         qb_e = ctx.qb_inv.get((ctx.tid, ctx.tkind, ms, ep)) or sentinel_qb
-        dl_rec = ctx.dl_best.get((ctx.tid, ctx.tkind, ms, ep)) or sentinel_dl
+        dl_rec = ctx.dl_part_best.get((ctx.tid, ctx.tkind, ms, ep, "")) or sentinel_dl
         emby_ep = ctx.emby_eps.get((ms, ep))
         act, _ = evaluate_episode_action(
             cand_match_level=pml,
@@ -384,14 +383,10 @@ def _lookup_ep_sources(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, bool]:
     if ep_part:
         qb_e = planner._qb_part_inv.get((ctx.tid, ctx.tkind, ms, me, ep_part)) or ctx.qb_inv.get((ctx.tid, ctx.tkind, ms, -1))
-        cand_dl = ctx.dl_best.get((ctx.tid, ctx.tkind, ms, me))
-        if cand_dl and (parse_torrent_title(cand_dl["raw_title"]).episode_part or "") != ep_part:
-            dl_rec = None
-        else:
-            dl_rec = cand_dl or ctx.dl_best.get((ctx.tid, ctx.tkind, ms, -1))
+        dl_rec = ctx.dl_part_best.get((ctx.tid, ctx.tkind, ms, me, ep_part)) or ctx.dl_best.get((ctx.tid, ctx.tkind, ms, -1))
         return qb_e, dl_rec, None, False
     qb_e = ctx.qb_inv.get((ctx.tid, ctx.tkind, ms, me)) or ctx.qb_inv.get((ctx.tid, ctx.tkind, ms, -1))
-    dl_rec = ctx.dl_best.get((ctx.tid, ctx.tkind, ms, me)) or ctx.dl_best.get((ctx.tid, ctx.tkind, ms, -1))
+    dl_rec = ctx.dl_part_best.get((ctx.tid, ctx.tkind, ms, me, "")) or ctx.dl_best.get((ctx.tid, ctx.tkind, ms, -1))
     emby_ep = ctx.emby_eps.get((ms, me))
     return qb_e, dl_rec, emby_ep, emby_ep is not None
 

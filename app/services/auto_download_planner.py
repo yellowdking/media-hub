@@ -25,6 +25,7 @@ from app.db.repos import (
 )
 from app.domain.episode_mapping import map_and_normalize_episode
 from app.domain.models import ParsedTorrent
+from app.domain.parser import parse_torrent_title
 from app.domain.spec import SpecProfile, match_candidate_to_subscription
 from app.domain.target_scope import check_disk_space_ok, list_chase_targets
 from app.services import plan_evaluator, qb_inventory, release_pusher
@@ -62,6 +63,7 @@ class _ShowPlanCtx:
     emby_eps: dict[tuple[int, int], dict[str, Any]]
     qb_inv: dict[tuple[int, str, int, int], dict[str, Any]]
     dl_best: dict[tuple[int, str, int, int], dict[str, Any]]
+    dl_part_best: dict[tuple[int, str, int, int, str], dict[str, Any]]
     offset_rules: list[dict[str, Any]]
     cycle_metrics: dict[str, dict[str, Any]]
     site_last_push: dict[str, float]
@@ -418,6 +420,7 @@ class AutoDownloadPlanner:
         emby_eps: dict[tuple[int, int], dict[str, Any]],
         qb_inv: dict[tuple[int, str, int, int], dict[str, Any]],
         dl_best: dict[tuple[int, str, int, int], dict[str, Any]],
+        dl_part_best: dict[tuple[int, str, int, int, str], dict[str, Any]],
         offset_rules: list[dict[str, Any]],
         cycle_metrics: dict[str, dict[str, Any]],
         site_last_push: dict[str, float],
@@ -447,6 +450,7 @@ class AutoDownloadPlanner:
             emby_eps=emby_eps,
             qb_inv=qb_inv,
             dl_best=dl_best,
+            dl_part_best=dl_part_best,
             offset_rules=offset_rules,
             cycle_metrics=cycle_metrics,
             site_last_push=site_last_push,
@@ -486,7 +490,11 @@ class AutoDownloadPlanner:
             mode_cfg = self.settings_repo.get("mode")
             dry_run = bool(mode_cfg.get("auto_download_dry_run", True))
             qb_inv = self.get_qb_inventory(force_refresh=True, exclude_hashes=exclude_hashes)
-            dl_best = self.downloads_repo.list_best_by_episode(include_dry_run=dry_run, exclude_ids=exclude_download_ids)
+            dl_best, dl_part_best = self.downloads_repo.list_best_by_episode_and_part(
+                include_dry_run=dry_run,
+                exclude_ids=exclude_download_ids,
+                part_extractor=lambda raw: parse_torrent_title(raw).episode_part or "",
+            )
             _, emby_by_tmdb = self.emby_repo.get_all_episodes_map()
             offset_rules = self.renamer_repo.list_rules(enabled_only=True)
             subs = {(int(s["tmdb_id"]), s["tmdb_kind"]): s for s in self.subs_repo.list()}
@@ -514,6 +522,7 @@ class AutoDownloadPlanner:
                     emby_eps=emby_by_tmdb.get(key[0], {}),
                     qb_inv=qb_inv,
                     dl_best=dl_best,
+                    dl_part_best=dl_part_best,
                     offset_rules=offset_rules,
                     cycle_metrics=cycle_metrics,
                     site_last_push=site_last_push,

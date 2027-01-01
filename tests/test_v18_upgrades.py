@@ -349,3 +349,203 @@ def test_nexusphp_search_url_secret_redaction_and_gap_api(tmp_path: Path) -> Non
         body: dict[str, Any] = r.json()
         assert body["tmdb_id"] == 235758
         assert body["searched_feeds"] == 0
+
+
+def test_episode_part_independent_dedup_and_upgrade(tmp_path: Path, monkeypatch) -> None:
+    c = _make_test_container(tmp_path)
+    c.settings_repo.set("mode", {"auto_download_dry_run": False, "qb_manager_dry_run": True, "renamer_dry_run": True})
+    c.qb_repo.upsert_client("qb1", "http://127.0.0.1:8080", "admin", "pass")
+    save_chase_targets(
+        c.settings_repo,
+        [{"qb_client": "qb1", "category": "web", "save_path": "/downloads/web", "media_types": []}],
+    )
+    monkeypatch.setattr(c.qb_pool, "list_torrents", lambda _cfg: [])
+    monkeypatch.setattr(c.qb_pool, "list_torrent_files", lambda _cfg, _h: [])
+    pushed_calls: list[dict[str, Any]] = []
+
+    def _fake_push(
+        *,
+        row: dict[str, Any],
+        episodes: list[int],
+        is_upgrade: bool = False,
+        old_rec: dict[str, Any] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        pushed_calls.append(
+            {
+                "raw_title": row["raw_title"],
+                "episodes": list(episodes),
+                "is_upgrade": bool(is_upgrade),
+                "old_rec_id": old_rec["id"] if old_rec else None,
+            }
+        )
+        return {"status": "pushed"}
+
+    monkeypatch.setattr(c.wall_service.planner, "push_release", _fake_push)
+
+    tid = 257161
+    c.catalog_repo.upsert(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "category": "variety",
+            "title": "喜人奇妙夜",
+            "original_title": "Amazing Night",
+            "year": 2024,
+            "status": "Returning Series",
+            "number_of_seasons": 3,
+        }
+    )
+    c.subs_repo.upsert(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "category": "variety",
+            "title": "喜人奇妙夜",
+            "target_spec_key": "2160p:SDR",
+            "target_resolution": "2160p",
+            "target_dr": "SDR",
+            "sdr_fallback": True,
+            "status": "active",
+            "source": "auto_emby",
+        }
+    )
+
+    # S03E03: main episode (2160p 60FPS) AND Plus part (2160p SDR) already completed & cleaned from qB.
+    # S03E04: only Plus part (2160p SDR) completed; main episode has NOT been downloaded yet.
+    # S03E05: main episode (2160p 60FPS) completed, Plus part only has 1080p SDR (upgradeable to 2160p).
+    rec_e3_main = c.downloads_repo.create(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "title": "喜人奇妙夜",
+            "season": 3,
+            "episodes": [3],
+            "spec_key": "2160p:SDR:60FPS",
+            "match_level": 2,
+            "raw_title": "[综艺]Amazing Night S03E03 2024 2160p TX WEB-DL H.265 HFR DDP2.0-HHWEB[喜人奇妙夜 第03集]",
+            "resolution": "2160p",
+            "is_hfr": True,
+            "quality_tier": 3,
+            "quality_score": 3200,
+            "status": "completed",
+            "cleanup_status": "cleaned",
+        }
+    )
+    c.downloads_repo.create(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "title": "喜人奇妙夜",
+            "season": 3,
+            "episodes": [3],
+            "spec_key": "2160p:SDR",
+            "match_level": 2,
+            "raw_title": "[综艺]Amazing Night S03E03 Plus 2026 2160p TX WEB-DL H265 DDP2.0-ADWeb[喜人奇妙夜 第03期加更]",
+            "resolution": "2160p",
+            "quality_tier": 3,
+            "quality_score": 3100,
+            "status": "completed",
+            "cleanup_status": "cleaned",
+        }
+    )
+    c.downloads_repo.create(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "title": "喜人奇妙夜",
+            "season": 3,
+            "episodes": [4],
+            "spec_key": "2160p:SDR",
+            "match_level": 2,
+            "raw_title": "[综艺]Amazing Night S03E04 Plus 2026 2160p TX WEB-DL H265 DDP2.0-ADWeb[喜人奇妙夜 第04期加更]",
+            "resolution": "2160p",
+            "quality_tier": 3,
+            "quality_score": 3100,
+            "status": "completed",
+            "cleanup_status": "cleaned",
+        }
+    )
+    rec_e5_main = c.downloads_repo.create(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "title": "喜人奇妙夜",
+            "season": 3,
+            "episodes": [5],
+            "spec_key": "2160p:SDR:60FPS",
+            "match_level": 2,
+            "raw_title": "[综艺]Amazing Night S03E05 2024 2160p TX WEB-DL H.265 HFR DDP2.0-HHWEB[喜人奇妙夜 第05集]",
+            "resolution": "2160p",
+            "is_hfr": True,
+            "quality_tier": 3,
+            "quality_score": 3200,
+            "status": "completed",
+            "cleanup_status": "cleaned",
+        }
+    )
+    rec_e5_plus_1080 = c.downloads_repo.create(
+        {
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+            "title": "喜人奇妙夜",
+            "season": 3,
+            "episodes": [5],
+            "spec_key": "1080p:SDR",
+            "match_level": 1,
+            "raw_title": "[综艺]Amazing Night S03E05 Plus 2026 1080p TX WEB-DL H265 AAC-ADWeb[喜人奇妙夜 第05期加更]",
+            "resolution": "1080p",
+            "quality_tier": 0,
+            "quality_score": 80,
+            "status": "pushed",
+            "cleanup_status": "none",
+        }
+    )
+    assert rec_e3_main["id"] and rec_e5_main["id"]
+
+    feed = c.feeds_repo.create(name="audiences", url="https://pt.example.org/rss")
+    rss_rows = [
+        {
+            "guid_key": "g_e3_plus_1080",
+            "feed_id": feed["id"],
+            "feed_name": feed["name"],
+            "raw_title": "[综艺]Amazing Night S03E03 Plus 2026 1080p TX WEB-DL H265 AAC-ADWeb[喜人奇妙夜 第03期加更]",
+            "download_url": "https://pt.example.org/dl/1",
+            "enclosure_bytes": 1_500_000_000,
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+        },
+        {
+            "guid_key": "g_e4_main_2160",
+            "feed_id": feed["id"],
+            "feed_name": feed["name"],
+            "raw_title": "[综艺]Amazing Night S03E04 2026 2160p TX WEB-DL H265 DDP2.0-ADWeb[喜人奇妙夜 第04集]",
+            "download_url": "https://pt.example.org/dl/2",
+            "enclosure_bytes": 4_000_000_000,
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+        },
+        {
+            "guid_key": "g_e5_plus_2160",
+            "feed_id": feed["id"],
+            "feed_name": feed["name"],
+            "raw_title": "[综艺]Amazing Night S03E05 Plus 2026 2160p TX WEB-DL H265 DDP2.0-ADWeb[喜人奇妙夜 第05期加更]",
+            "download_url": "https://pt.example.org/dl/3",
+            "enclosure_bytes": 3_500_000_000,
+            "tmdb_id": tid,
+            "tmdb_kind": "tv",
+        },
+    ]
+    c.rss_items_repo.upsert_items(feed["id"], feed["name"], rss_rows)
+
+    res = c.wall_service.run_auto_download(only_tmdb=(tid, "tv"))
+    assert res["pushed"] == 1
+    assert res["upgraded"] == 1
+    assert len(pushed_calls) == 2
+
+    by_ep = {tuple(x["episodes"]): x for x in pushed_calls}
+    assert (3,) not in by_ep
+    assert (4,) in by_ep and by_ep[(4,)]["is_upgrade"] is False
+    assert (5,) in by_ep and by_ep[(5,)]["is_upgrade"] is True
+    assert by_ep[(5,)]["old_rec_id"] == rec_e5_plus_1080["id"]
+

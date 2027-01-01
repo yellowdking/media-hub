@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -248,14 +249,18 @@ class DownloadsRepo:
             )
         return [self._hydrate(r) for r in rows]
 
-    def list_best_by_episode(
+    def list_best_by_episode_and_part(
         self,
         *,
         include_dry_run: bool = False,
         tmdb_id: int | None = None,
         tmdb_kind: str | None = None,
         exclude_ids: set[int] | None = None,
-    ) -> dict[tuple[int, str, int, int], dict[str, Any]]:
+        part_extractor: Callable[[str], str] | None = None,
+    ) -> tuple[
+        dict[tuple[int, str, int, int], dict[str, Any]],
+        dict[tuple[int, str, int, int, str], dict[str, Any]],
+    ]:
         statuses = ("pushed", "completed", "dry_run") if include_dry_run else ("pushed", "completed")
         ph = ",".join("?" for _ in statuses)
         clauses = [f"status IN ({ph})"]
@@ -281,35 +286,53 @@ class DownloadsRepo:
                     params,
                 ).fetchall()
             )
+
+        def _rec_rank(rec: dict[str, Any]) -> tuple[int, int, int, int, float]:
+            return (
+                int(rec.get("match_level") or 0),
+                int(rec.get("quality_tier") or 0),
+                int(bool(rec.get("is_hfr"))),
+                int(rec.get("quality_score") or 0),
+                float(rec.get("per_episode_gb") or 0.0),
+            )
+
         best: dict[tuple[int, str, int, int], dict[str, Any]] = {}
+        part_best: dict[tuple[int, str, int, int, str], dict[str, Any]] = {}
         for r in rows:
             self._hydrate(r)
             tid = int(r["tmdb_id"])
             tk = r["tmdb_kind"] or "tv"
             s = int(r.get("season") or 1)
-            rank = (
-                int(r.get("match_level") or 0),
-                int(r.get("quality_tier") or 0),
-                int(bool(r.get("is_hfr"))),
-                int(r.get("quality_score") or 0),
-                float(r.get("per_episode_gb") or 0.0),
-            )
+            rank = _rec_rank(r)
+            ep_part = (part_extractor(str(r.get("raw_title") or "")) or "") if part_extractor is not None else ""
             eps = r["episodes"] if r["episodes"] else ([0] if tk == "movie" else [-1])
             for ep in eps:
-                k = (tid, tk, s, int(ep))
+                ep_i = int(ep)
+                k = (tid, tk, s, ep_i)
                 cur = best.get(k)
-                if cur is None:
+                if cur is None or rank > _rec_rank(cur):
                     best[k] = r
-                else:
-                    cr = (
-                        int(cur.get("match_level") or 0),
-                        int(cur.get("quality_tier") or 0),
-                        int(bool(cur.get("is_hfr"))),
-                        int(cur.get("quality_score") or 0),
-                        float(cur.get("per_episode_gb") or 0.0),
-                    )
-                    if rank > cr:
-                        best[k] = r
+                if part_extractor is not None:
+                    pk = (tid, tk, s, ep_i, ep_part)
+                    cur_p = part_best.get(pk)
+                    if cur_p is None or rank > _rec_rank(cur_p):
+                        part_best[pk] = r
+        return best, part_best
+
+    def list_best_by_episode(
+        self,
+        *,
+        include_dry_run: bool = False,
+        tmdb_id: int | None = None,
+        tmdb_kind: str | None = None,
+        exclude_ids: set[int] | None = None,
+    ) -> dict[tuple[int, str, int, int], dict[str, Any]]:
+        best, _ = self.list_best_by_episode_and_part(
+            include_dry_run=include_dry_run,
+            tmdb_id=tmdb_id,
+            tmdb_kind=tmdb_kind,
+            exclude_ids=exclude_ids,
+        )
         return best
 
     def has_title_pushed(self, raw_title: str, *, include_dry_run: bool = False) -> bool:
