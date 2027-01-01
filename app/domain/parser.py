@@ -55,10 +55,10 @@ _GROUP_RE = re.compile(r"-([A-Za-z0-9_@.]+)\s*$")
 _YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 
 _SE_RANGE_RE = re.compile(
-    r"(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?:\s*[-~]\s*(?:S\d{1,2})?E?(\d{1,4}))?(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])S((?:19|20)\d{2}|\d{1,2})E(\d{1,4})(?:\s*[-~]\s*(?:S(?:(?:19|20)\d{2}|\d{1,2}))?E?(\d{1,4}))?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-_SEASON_ONLY_RE = re.compile(r"(?<![A-Za-z0-9])S(\d{1,2})(?![A-Za-z0-9])", re.IGNORECASE)
+_SEASON_ONLY_RE = re.compile(r"(?<![A-Za-z0-9])S((?:19|20)\d{2}|\d{1,2})(?![A-Za-z0-9])", re.IGNORECASE)
 _EP_ONLY_RE = re.compile(
     r"(?<![A-Za-z0-9])EP?(\d{1,4})(?:\s*[-~]\s*(?:EP?)?(\d{1,4}))?(?![A-Za-z0-9])",
     re.IGNORECASE,
@@ -76,11 +76,11 @@ _SE_PART_RE = re.compile(
     re.IGNORECASE,
 )
 _EP_PART_RE = re.compile(
-    r"(?:第\s*\d+\s*[集期话]|E\d{1,4})\s*[（(\[\s_-]*(上|中|下|加更版?|纯享版?)[）)\]]?",
+    r"(?:第\s*\d+\s*[集期话]|E\d{1,4})\s*[（(\[\s_-]*(上|中|下|加更版?|纯享版?|抢先(?:看|逛)|Peek)(?![A-Za-z0-9])[）)\]]?",
     re.IGNORECASE,
 )
-_CN_SEASON_RE = re.compile(r"第\s*(\d{1,2})\s*[季部]")
-_CN_NUM_SEASON_RE = re.compile(r"第\s*([一二三四五六七八九十]+)\s*[季部]")
+_CN_SEASON_RE = re.compile(r"第\s*(\d{1,2})\s*(?:季|部(?!\s*[:：]))")
+_CN_NUM_SEASON_RE = re.compile(r"第\s*([一二三四五六七八九十]+)\s*(?:季|部(?!\s*[:：]))")
 _TOTAL_EPS_RE = re.compile(r"全\s*(\d{1,3})\s*[集期话]")
 
 _COMPLETE_RE = re.compile(
@@ -319,7 +319,10 @@ def _extract_season_episodes(
     part_m = _EP_PART_RE.search(f"{main_title} {subtitle}")
     if part_m:
         raw_p = part_m.group(1)
-        episode_part = raw_p.rstrip("版") if len(raw_p) > 2 else raw_p
+        if raw_p.lower() == "peek" or raw_p.startswith("抢先"):
+            episode_part = "抢先"
+        else:
+            episode_part = raw_p.rstrip("版") if len(raw_p) > 2 else raw_p
 
     se_part = _SE_PART_RE.search(main_title)
     if se_part:
@@ -589,7 +592,8 @@ def _extract_cn_aliases(subtitle: str, *, is_movie: bool = False) -> list[str]:
     for part in head.split("/"):
         raw_part = _CN_SUBTITLE_SPEC_TAIL_RE.sub("", part.strip()).strip()
         raw_part = re.sub(r"[（(](?:剧版|电影版|动漫版|国漫|(?:19|20)\d{2})[）)]", "", raw_part).strip()
-        cleaned = re.sub(r"\s*第[一二三四五六七八九十百\d]+[季部期].*$", "", raw_part).strip()
+        cleaned = re.sub(r"\s*第[一二三四五六七八九十百\d]+(?:[季期]|部(?!\s*[:：])).*$", "", raw_part).strip()
+        cleaned = re.sub(r"\s*(?:19|20)\d{2}\s*年度.*$", "", cleaned).strip()
         cleaned = re.sub(r"\s*年番\d*$", "", cleaned).strip()
         cleaned = re.sub(r"\s+Season\s*\d+.*$", "", cleaned, flags=re.IGNORECASE).strip()
         cleaned = re.sub(r"\s+(?:Part\s*(?:\d+|[IVX]+)|Cour\s*\d+|\d+(?:st|nd|rd|th)\s+Season)\b.*$", "", cleaned, flags=re.IGNORECASE).strip()
@@ -604,7 +608,14 @@ def _extract_cn_aliases(subtitle: str, *, is_movie: bool = False) -> list[str]:
         if bilingual_m:
             cn_head = bilingual_m.group(1).strip(" .-_")
             foreign_tail = bilingual_m.group(2).strip(" .-_")
-            if re.search(r"[\u4e00-\u9fff]", cn_head) and re.search(r"[\uac00-\ud7af\u3040-\u30ff]", foreign_tail):
+            is_jk_tail = bool(re.search(r"[\uac00-\ud7af\u3040-\u30ff]", foreign_tail))
+            is_latin_tail = (
+                bool(re.search(r"[A-Za-z\u00C0-\u024F]", foreign_tail))
+                and not re.search(r"[\u4e00-\u9fff]", foreign_tail)
+                and not _SPINOFF_QUALIFIER_RE.search(foreign_tail)
+                and not re.fullmatch(r"(?:[IVX]+|S\d{1,4}(?:E\d{1,4})?)", foreign_tail, re.IGNORECASE)
+            )
+            if re.search(r"[\u4e00-\u9fff]", cn_head) and (is_jk_tail or is_latin_tail):
                 if is_valid_title_alias(cn_head) and cn_head not in aliases:
                     aliases.append(cn_head)
                 if is_valid_title_alias(foreign_tail) and foreign_tail not in aliases:
@@ -672,7 +683,7 @@ def _extract_en_title(main_title: str) -> str:
     if lead_m and lead_m.end() < len(work):
         work = work[lead_m.end() :]
     cut = re.search(
-        r"(?:[\s.]+(?:Part[\s.]*(?:\d+|[IVX]+)|Season[\s.]*\d+|\d+(?:st|nd|rd|th)[\s.]+Season|S\d{1,2}(?:E\d{1,4})?|(?:19|20)\d{2}|4320p|2160p|1080[pi]|720p|8K|4K)(?![A-Za-z0-9]))",
+        r"(?:[\s.]+(?:Part[\s.]*(?:\d+|[IVX]+)|Season[\s.]*\d+|\d+(?:st|nd|rd|th)[\s.]+Season|S(?:(?:19|20)\d{2}|\d{1,2})(?:E\d{1,4})?|(?:19|20)\d{2}|4320p|2160p|1080[pi]|720p|8K|4K)(?![A-Za-z0-9]))",
         work,
         flags=re.IGNORECASE,
     )
@@ -690,7 +701,8 @@ def _extract_leading_cn(main_title: str) -> str:
     raw_cn = m.group(1).strip(" .，。！？、：:")
     if len(raw_cn) > 48:
         return ""
-    stripped = re.sub(r"[\s.]+第\s*[一二三四五六七八九十百\d]+\s*[季部期].*$", "", raw_cn).strip(" .，。！？、：:")
+    stripped = re.sub(r"[\s.]+第\s*[一二三四五六七八九十百\d]+\s*(?:[季期]|部(?!\s*[:：])).*$", "", raw_cn).strip(" .，。！？、：:")
+    stripped = re.sub(r"[\s.]*(?:19|20)\d{2}\s*年度.*$", "", stripped).strip(" .，。！？、：:")
     stripped = re.sub(r"[\s.]*年番\d*$", "", stripped).strip(" .，。！？、：:")
     return stripped or raw_cn
 

@@ -431,7 +431,8 @@ class AutoDownloadPlanner:
     ) -> _ShowPlanCtx:
         cat_row = self.catalog_repo.get(tid, tkind)
         if tkind == "tv" and any(
-            p_chk.episodes and (int(p_chk.season or 1) >= 2 or max(p_chk.episodes) > 12)
+            int(p_chk.season or 1) >= 1900
+            or (p_chk.episodes and (int(p_chk.season or 1) >= 2 or max(p_chk.episodes) > 12))
             for _, p_chk, _ in grp["items"]
         ):
             cat_row = self.tmdb_resolver.ensure_seasons_meta(tid, tkind, str(sub.get("category") or "")) or cat_row

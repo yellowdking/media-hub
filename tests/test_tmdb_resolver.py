@@ -184,3 +184,107 @@ def test_empty_original_name_never_triggers_english_substring_bonus(tmp_path: Pa
     assert res["confident"] is False
 
 
+def test_resolve_diacritics_latin_orig_en_verify_prefix_movie_fallback_and_year_season(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.domain.episode_mapping import normalize_tmdb_season_episode
+    from app.domain.models import norm_title
+
+    # Diacritic folding only affects Latin letters (Japanese dakuten stays distinct)
+    assert norm_title("15: A Quinceañera Story") == norm_title("15 A Quinceanera Story")
+    assert norm_title("El niño") == norm_title("El nino")
+    assert norm_title("が") != norm_title("か")
+
+    # Year-season S2026 / S2027 maps to TMDB season via air_dates
+    meta = {
+        "counts": {"5": 50, "6": 3},
+        "air_dates": {"1": "2022-01-01", "5": "2026-01-03", "6": "2027-01-02"},
+    }
+    assert normalize_tmdb_season_episode(2026, 0, meta) == (5, 0)
+    assert normalize_tmdb_season_episode(2027, 1, meta) == (6, 1)
+
+    class _RichFakeTmdb:
+        def search_tv(self, query: str, year: int | None = None, language: str | None = None) -> list[dict]:
+            if query == "How To Lose It All":
+                if language == "en-US":
+                    return [{"id": 345598, "name": "How To Lose It All", "original_name": "Cómo perderlo todo", "first_air_date": "2027-01-01", "genre_ids": [18]}]
+                return [{"id": 345598, "name": "Cómo perderlo todo", "original_name": "Cómo perderlo todo", "first_air_date": "2027-01-01", "genre_ids": [18]}]
+            if query == "15 A Quinceanera Story":
+                return [{"id": 85607, "name": "拉美裔少女的十五岁成人礼", "original_name": "15: A Quinceañera Story", "first_air_date": "2017-12-19", "genre_ids": [99]}]
+            if query == "One Night in Idaho The College Murders":
+                return [{"id": 293691, "name": "爱达荷惊魂夜：校园谋杀案", "original_name": "One Night in Idaho", "first_air_date": "2025-07-11", "genre_ids": [99]}]
+            if query == "你好，星期六" and year is None:
+                return [{"id": 154770, "name": "你好，星期六", "original_name": "你好，星期六", "first_air_date": "2022-01-01", "genre_ids": [10764]}]
+            return []
+
+        def search_movie(self, query: str, year: int | None = None, language: str | None = None) -> list[dict]:
+            if query in ("三国第一部：争洛阳", "Three Kingdoms The Beginning"):
+                return [{"id": 1671541, "title": "三国第一部：争洛阳", "original_title": "三国第一部：争洛阳", "release_date": "2026-07-01", "genre_ids": [16, 36]}]
+            if query in ("逝去的孩子", "El niño", "The Child"):
+                return [{"id": 1506401, "title": "逝去的孩子", "original_title": "El niño", "release_date": "2026-05-01", "genre_ids": [18]}]
+            return []
+
+        def get_tv_details(self, tmdb_id: int) -> dict:
+            return {}
+
+        def get_movie_details(self, tmdb_id: int) -> dict:
+            return {}
+
+    resolver = _make_resolver(tmp_path)
+    monkeypatch.setattr(resolver, "get_tmdb_client", lambda: _RichFakeTmdb())
+
+    # 1. Animated movie uploaded under [动漫] with "第一部：争洛阳"
+    r_tk = resolver.resolve_parsed(
+        parse_torrent_title(
+            "[动漫(Animations)]Three Kingdoms The Beginning 2026 2160p WEB-DL 60Fps HQ H265-UBWEB"
+            "[三国第一部：争洛阳 | 导演: 谢君伟][19.24 GB]"
+        ),
+        allow_api=True,
+    )
+    assert r_tk["confident"] is True and r_tk["tmdb_id"] == 1671541 and r_tk["tmdb_kind"] == "movie"
+
+    # 2. Variety year-season pack S2026
+    r_h6 = resolver.resolve_parsed(
+        parse_torrent_title(
+            "[综艺]H!6 S2026 2026 1080p WEB-DL H265 AAC-ADWeb[你好，星期六 2026年度 全40期 共193集 / H!6][243.14 GB]"
+        ),
+        allow_api=True,
+    )
+    assert r_h6["confident"] is True and r_h6["tmdb_id"] == 154770 and r_h6["tmdb_kind"] == "tv"
+
+    # 3. Non-English Latin original_name verified via en-US
+    r_es = resolver.resolve_parsed(
+        parse_torrent_title("[电视剧]How To Lose It All S01 2027 2160p NF WEB-DL-HHWEB[人生崩坏指南 | 全12集]"),
+        allow_api=True,
+    )
+    assert r_es["confident"] is True and r_es["tmdb_id"] == 345598
+
+    # 4. Diacritic folding (Quinceañera == Quinceanera)
+    r_q = resolver.resolve_parsed(
+        parse_torrent_title(
+            "[纪录片(Documentaries)]15 A Quinceanera Story 2017 S01 Complete 1080p HMAX WEB-DL-UBWEB"
+            "[15：一个少女的成人礼故事/甜蜜15岁 | 全4集]"
+        ),
+        allow_api=True,
+    )
+    assert r_q["confident"] is True and r_q["tmdb_id"] == 85607
+
+    # 5. Word-boundary prefix match with subtitle-appended English title
+    r_idaho = resolver.resolve_parsed(
+        parse_torrent_title(
+            "[纪录片(Documentaries)]One Night in Idaho The College Murders 2026 S02 Complete 1080p AMZN WEB-DL-UBWEB"
+            "[爱达荷州的一夜：校园谋杀案 第二季 | 全3集]"
+        ),
+        allow_api=True,
+    )
+    assert r_idaho["confident"] is True and r_idaho["tmdb_id"] == 293691
+
+    # 6. Bilingual CN + Latin movie subtitle
+    r_child = resolver.resolve_parsed(
+        parse_torrent_title("[电影]The Child 2026 2160p NF WEB-DL-ADWeb[逝去的孩子 El niño | 类型: 剧情]"),
+        allow_api=True,
+    )
+    assert r_child["confident"] is True and r_child["tmdb_id"] == 1506401 and r_child["tmdb_kind"] == "movie"
+
+
+

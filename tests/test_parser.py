@@ -267,5 +267,52 @@ def test_donghua_detection_and_season_alias_cleanup():
     assert 1.18 <= pack.per_episode_gb <= 1.20
 
 
+def test_part_colon_movie_title_year_season_variety_and_bilingual_latin_split():
+    # Animated film with "第一部：副标题" must NOT be stripped to "三国" or given season=1
+    tk = parse_torrent_title(
+        "[动漫(Animations)]Three Kingdoms The Beginning 2026 2160p WEB-DL 60Fps HQ H265 10bit DTS5.1-UBWEB"
+        "[三国第一部：争洛阳 | 导演: 谢君伟 | 主演: 王凯 [国语/中字] [4K60FPS HQ版]][19.24 GB]"
+    )
+    assert tk.title_cn == "三国第一部：争洛阳"
+    assert tk.title_en == "Three Kingdoms The Beginning"
+    assert tk.season is None
+    assert tk.episodes == []
+    assert tk.is_complete_pack is False
+
+    # Year-based variety complete pack: S2026 + "2026年度"
+    h6_pack = parse_torrent_title(
+        "[综艺]H!6 S2026 2026 1080p WEB-DL H265 AAC-ADWeb"
+        "[你好，星期六 2026年度 全40期 共193集 / H!6][243.14 GB][anonymous]"
+    )
+    assert h6_pack.media_type == "variety"
+    assert h6_pack.title_cn == "你好，星期六"
+    assert h6_pack.title_en == "H!6"
+    assert h6_pack.season == 2026
+    assert h6_pack.is_complete_pack is True
+    assert h6_pack.pack_episode_count == 40
+
+    # Year-based variety episode clip: S2027E01 Peek + "2027年度 抢先逛"
+    h6_peek = parse_torrent_title(
+        "[综艺]H!6 S2027E01 Peek 2027 2160p MGTV WEB-DL H264 AAC-ADWeb"
+        "[你好，星期六 2027年度 抢先逛  好六街抢先逛第01期：复古开场舞][3.38 GB][anonymous]"
+    )
+    assert h6_peek.title_cn == "你好，星期六"
+    assert h6_peek.title_en == "H!6"
+    assert h6_peek.season == 2027
+    assert h6_peek.episodes == [1]
+    assert h6_peek.episode_part == "抢先"
+
+    # Bilingual CN + Latin subtitle splits cleanly
+    child = parse_torrent_title(
+        "[电影]The Child 2026 2160p NF WEB-DL HDR H.265 DDP5.1 Atmos-ADWeb"
+        "[逝去的孩子 El niño | 类型: 剧情][13.88 GB][anonymous]"
+    )
+    assert child.media_type == "movie"
+    assert child.title_cn == "逝去的孩子"
+    assert "El niño" in child.cn_aliases
+    assert child.title_en == "The Child"
+
+
+
 
 

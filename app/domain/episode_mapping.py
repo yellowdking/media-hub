@@ -193,8 +193,21 @@ def normalize_tmdb_season_episode(
     *,
     show_status: str = "",
 ) -> tuple[int, int]:
-    """Normalize cumulative anime numbering (e.g. Baha S02E23 -> TMDB S02E11) using TMDB season counts."""
-    if episode <= 0 or not isinstance(seasons_meta, dict):
+    """Normalize year-seasons (S2026 -> TMDB season) and cumulative anime numbering via TMDB season metadata."""
+    if not isinstance(seasons_meta, dict):
+        return season, episode
+    if season >= 1900:
+        air_dates = seasons_meta.get("air_dates") or {}
+        if isinstance(air_dates, dict):
+            yr_str = str(season)
+            matched_seasons = [
+                int(sk)
+                for sk, s_air in air_dates.items()
+                if str(sk).isdigit() and int(sk) >= 1 and str(s_air or "").startswith(yr_str)
+            ]
+            if len(matched_seasons) == 1:
+                season = matched_seasons[0]
+    if episode <= 0:
         return season, episode
     raw_counts = seasons_meta.get("counts") or {}
     if not isinstance(raw_counts, dict):

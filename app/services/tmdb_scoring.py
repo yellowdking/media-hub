@@ -286,10 +286,9 @@ def _fetch_en_localized_titles(
         if rid not in pool:
             continue
         r_obj = pool[rid]
-        if (
-            not is_pure_latin_title((r_obj.get("original_title" if is_movie else "original_name") or "").strip())
-            and norm_title((r_obj.get("title" if is_movie else "name") or "").strip()) != norm_en
-        ):
+        orig_str = (r_obj.get("original_title" if is_movie else "original_name") or "").strip()
+        name_str = (r_obj.get("title" if is_movie else "name") or "").strip()
+        if norm_title(orig_str) != norm_en and norm_title(name_str) != norm_en:
             q_pair = en_query_by_id.get(rid) or (en_title, search_year)
             if q_pair not in verify_queries:
                 verify_queries.append(q_pair)
@@ -378,20 +377,34 @@ def _score_candidate(
             )
         ):
             title_pts += 25
-        elif (
-            is_movie
-            and parsed.year
-            and cand_yr
-            and abs(int(cand_yr) - int(parsed.year)) <= 1
-            and is_pure_latin_title(en_title)
-        ):
-            for cand_en in (en_loc_raw, orig, name):
-                if not cand_en or not is_pure_latin_title(cand_en):
-                    continue
-                inter, overlap, jaccard = latin_movie_token_similarity(en_title, cand_en)
-                if inter >= 4 and overlap >= 0.72 and jaccard >= 0.50:
-                    title_pts += 55
-                    break
+        else:
+            if (
+                is_movie
+                and parsed.year
+                and cand_yr
+                and abs(int(cand_yr) - int(parsed.year)) <= 1
+                and is_pure_latin_title(en_title)
+            ):
+                for cand_en in (en_loc_raw, orig, name):
+                    if not cand_en or not is_pure_latin_title(cand_en):
+                        continue
+                    inter, overlap, jaccard = latin_movie_token_similarity(en_title, cand_en)
+                    if inter >= 4 and overlap >= 0.72 and jaccard >= 0.50:
+                        title_pts += 55
+                        break
+            if title_pts == 0 and is_pure_latin_title(en_title):
+                en_words = _LATIN_WORD_RE.findall(en_title.lower())
+                for cand_en in (en_loc_raw, orig, name):
+                    if not cand_en or not is_pure_latin_title(cand_en):
+                        continue
+                    n_cand = norm_title(cand_en)
+                    if min(len(norm_en), len(n_cand)) < 10:
+                        continue
+                    c_words = _LATIN_WORD_RE.findall(cand_en.lower())
+                    short_w, long_w = (en_words, c_words) if len(en_words) <= len(c_words) else (c_words, en_words)
+                    if len(short_w) >= 2 and long_w[: len(short_w)] == short_w:
+                        title_pts += 25
+                        break
 
     if rid in en_hit_ids and 0 < title_pts < 55:
         title_pts += 30
@@ -587,7 +600,7 @@ def resolve_local_indexes(
         return False
 
     def _season_count_conflicts(cat_row: dict[str, Any] | None) -> bool:
-        if not cat_row or season < 2 or parsed.year is not None:
+        if not cat_row or season < 2 or season >= 1900 or parsed.year is not None:
             return False
         if cat_row.get("tmdb_kind") != "tv":
             return False

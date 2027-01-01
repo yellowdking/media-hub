@@ -1,12 +1,30 @@
 """Pure domain data models and title normalization helpers (no I/O)."""
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
+
+
+def _fold_latin_diacritics(text: str) -> str:
+    """Strip combining accent marks on Latin letters only (preserving CJK, Kana dakuten, Hangul)."""
+    if text.isascii():
+        return text
+    out: list[str] = []
+    for ch in text:
+        if ord(ch) < 128:
+            out.append(ch)
+        elif "LATIN" in unicodedata.name(ch, ""):
+            decomposed = unicodedata.normalize("NFD", ch)
+            out.append("".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def norm_title(text: str) -> str:
     """Normalize show/movie title for reliable cross-site, Emby, and TMDB matching."""
-    return re.sub(r"[\s\-_:：·.。,，!！?？'\"()（）【】\[\]『』《》~～]+", "", (text or "").strip().lower())
+    folded = _fold_latin_diacritics((text or "").strip().lower())
+    return re.sub(r"[\s\-_:：·.。,，!！?？'\"()（）【】\[\]『』《》~～]+", "", folded)
 
 
 @dataclass
